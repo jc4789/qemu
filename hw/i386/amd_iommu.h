@@ -33,6 +33,9 @@
 #define AMDVI_CAPAB_RANGE             0x0C
 #define AMDVI_CAPAB_MISC              0x10
 
+/* IOMMU Base Address Low Register [Capability Offset 04h] */
+#define AMDVI_CAPAB_BAR_ENABLE        (1 << 0)
+
 #define AMDVI_CAPAB_SIZE              0x18
 #define AMDVI_CAPAB_REG_SIZE          0x04
 

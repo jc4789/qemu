@@ -2594,10 +2594,22 @@ static void amdvi_pci_realize(PCIDevice *pdev, Error **errp)
     /* reset device ident */
     pci_config_set_prog_interface(pdev->config, 0);
 
-    /* reset AMDVI specific capabilities, all r/o */
+    /*
+     * reset AMDVI specific capabilities, all r/o
+     *
+     * The MMIO registers decode at AMDVI_BASE_ADDR from power-on and the IVRS
+     * that QEMU builds names that base: QEMU stands in for the firmware that
+     * programs the base address and sets Enable. AMD I/O Virtualization
+     * Technology (IOMMU) Specification (48882 rev 3.10), 3.2, Capability
+     * Offset 04h: Enable = 1 says the IOMMU accepts memory accesses to the
+     * base address, and writing it with 1 locks the RW capability registers
+     * until the next system reset. A guest that follows 2.3 reads Enable
+     * before it touches the MMIO registers.
+     */
     pci_set_long(pdev->config + s->capab_offset, AMDVI_CAPAB_FEATURES);
     pci_set_long(pdev->config + s->capab_offset + AMDVI_CAPAB_BAR_LOW,
-                 AMDVI_BASE_ADDR & MAKE_64BIT_MASK(14, 18));
+                 (AMDVI_BASE_ADDR & MAKE_64BIT_MASK(14, 18)) |
+                 AMDVI_CAPAB_BAR_ENABLE);
     pci_set_long(pdev->config + s->capab_offset + AMDVI_CAPAB_BAR_HIGH,
                 AMDVI_BASE_ADDR >> 32);
     pci_set_long(pdev->config + s->capab_offset + AMDVI_CAPAB_RANGE,

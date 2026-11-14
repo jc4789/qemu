@@ -25,6 +25,12 @@ Command line switches
     by default. Students shall set dma_mask for the device in the OS driver
     properly.
 
+``-device edu[,vendor_id=id][,device_id=id][,class_id=class]``
+    The Vendor ID, the Device ID and the class code (base class and sub-class)
+    of the configuration space. The defaults are ``0x1234``, ``0x11e8`` and
+    ``0x00ff``. With another identity an OS binds the driver of that identity
+    to the device, whose registers stay those of this document.
+
 PCI specs
 ---------
 

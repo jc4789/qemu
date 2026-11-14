@@ -75,6 +75,10 @@ struct EduState {
     QEMUTimer dma_timer;
     char dma_buf[DMA_SIZE];
     uint64_t dma_mask;
+    /* The identity in the configuration space (the properties vendor_id, device_id, class_id). */
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint16_t class_id;
 };
 
 static bool edu_msi_enabled(EduState *edu)
@@ -376,6 +380,9 @@ static void pci_edu_realize(PCIDevice *pdev, Error **errp)
     uint8_t *pci_conf = pdev->config;
 
     pci_config_set_interrupt_pin(pci_conf, 1);
+    pci_config_set_vendor_id(pci_conf, edu->vendor_id);
+    pci_config_set_device_id(pci_conf, edu->device_id);
+    pci_config_set_class(pci_conf, edu->class_id);
 
     if (msi_init(pdev, 0, 1, true, false, errp)) {
         return;
@@ -417,6 +424,15 @@ static void edu_instance_init(Object *obj)
     edu->dma_mask = (1UL << 28) - 1;
     object_property_add_uint64_ptr(obj, "dma_mask",
                                    &edu->dma_mask, OBJ_PROP_FLAG_READWRITE);
+    edu->vendor_id = PCI_VENDOR_ID_QEMU;
+    edu->device_id = 0x11e8;
+    edu->class_id = PCI_CLASS_OTHERS;
+    object_property_add_uint16_ptr(obj, "vendor_id",
+                                   &edu->vendor_id, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "device_id",
+                                   &edu->device_id, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "class_id",
+                                   &edu->class_id, OBJ_PROP_FLAG_READWRITE);
 }
 
 static void edu_class_init(ObjectClass *class, const void *data)

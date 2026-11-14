@@ -2096,7 +2096,14 @@ static int amdvi_int_remap_legacy(AMDVIState *iommu,
     irq->delivery_mode = int_type;
     irq->vector = FIELD_EX32(irte, AMDVI_IRTE, VECTOR);
     irq->dest_mode = FIELD_EX32(irte, AMDVI_IRTE, DM);
-    irq->redir_hint = FIELD_EX32(irte, AMDVI_IRTE, RQ_EOI);
+    /*
+     * RqEoi ("EOI cycle required", AMD IOMMU spec 48882 Tables 20 and 22)
+     * sits where the upstream interrupt message carries its Trigger Mode
+     * (Figure 3 and Table 4): the local APIC broadcasts the EOI of a
+     * level-sensitive vector to the IOAPICs (2.10.5), which is what
+     * clears the Remote IRR of the source pin.
+     */
+    irq->trigger_mode = FIELD_EX32(irte, AMDVI_IRTE, RQ_EOI);
     irq->dest = FIELD_EX32(irte, AMDVI_IRTE, DESTINATION);
 
     return 0;
@@ -2159,7 +2166,8 @@ static int amdvi_int_remap_ga(AMDVIState *iommu,
     irq->delivery_mode = int_type;
     irq->vector = FIELD_EX64(irte.ga_hi, AMDVI_IRTE_GA_HI, VECTOR);
     irq->dest_mode = FIELD_EX64(irte.ga_lo, AMDVI_IRTE_GA_LO, DM);
-    irq->redir_hint = FIELD_EX64(irte.ga_lo, AMDVI_IRTE_GA_LO, RQ_EOI);
+    /* RqEoi is the Trigger Mode: see amdvi_int_remap_legacy() */
+    irq->trigger_mode = FIELD_EX64(irte.ga_lo, AMDVI_IRTE_GA_LO, RQ_EOI);
     if (iommu->xten) {
         irq->dest = FIELD_EX64(irte.ga_lo, AMDVI_IRTE_GA_LO, DESTINATION) |
                     (FIELD_EX64(irte.ga_hi, AMDVI_IRTE_GA_HI, DESTINATION_HI)

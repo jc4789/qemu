@@ -1653,7 +1653,7 @@ static uint64_t amdvi_mmio_read(void *opaque, hwaddr addr, unsigned size)
 
 static void amdvi_handle_control_write(AMDVIState *s)
 {
-    unsigned long control = amdvi_readq(s, AMDVI_MMIO_CONTROL);
+    uint64_t control = amdvi_readq(s, AMDVI_MMIO_CONTROL);
     s->enabled = !!(control & AMDVI_MMIO_CONTROL_AMDVIEN);
 
     s->evtlog_enabled = s->enabled && !!(control &

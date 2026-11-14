@@ -33,6 +33,7 @@
 #include "qemu/units.h"
 #include "hw/pci/pci_bridge.h"
 #include "hw/pci/pci_bus.h"
+#include "hw/pci/pcie.h"
 #include "qemu/module.h"
 #include "qemu/range.h"
 #include "qapi/error.h"
@@ -276,6 +277,10 @@ void pci_bridge_write_config(PCIDevice *d,
     if (~oldctl & newctl & PCI_BRIDGE_CTL_BUS_RESET) {
         /* Trigger hot reset on 0->1 transition. */
         bus_cold_reset(BUS(&s->sec_bus));
+    }
+    if ((oldctl ^ newctl) & PCI_BRIDGE_CTL_BUS_RESET) {
+        /* The hot reset takes the Link down; it trains when the bit clears. */
+        pcie_cap_link_sync(d);
     }
 }
 

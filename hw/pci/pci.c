@@ -29,6 +29,7 @@
 #include "hw/core/irq.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_bridge.h"
+#include "hw/pci/pcie.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_host.h"
 #include "hw/core/qdev-properties.h"
@@ -1502,6 +1503,16 @@ static void pci_unregister_io_regions(PCIDevice *pci_dev)
     pci_unregister_vga(pci_dev);
 }
 
+/* The Link of the Downstream Port above follows what sits below it. */
+static void pci_link_sync(PCIDevice *pci_dev)
+{
+    PCIDevice *port = pci_bridge_get_device(pci_get_bus(pci_dev));
+
+    if (port) {
+        pcie_cap_link_sync(port);
+    }
+}
+
 static void pci_qdev_unrealize(DeviceState *dev)
 {
     PCIDevice *pci_dev = PCI_DEVICE(dev);
@@ -1516,6 +1527,7 @@ static void pci_qdev_unrealize(DeviceState *dev)
 
     pci_device_deassert_intx(pci_dev);
     do_pci_unregister_device(pci_dev);
+    pci_link_sync(pci_dev);
 
     pci_dev->msi_trigger = NULL;
 }
@@ -2412,6 +2424,7 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
     }
 
     pci_set_power(pci_dev, true);
+    pci_link_sync(pci_dev);
 
     pci_dev->msi_trigger = pci_msi_trigger;
 }

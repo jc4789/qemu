@@ -238,6 +238,46 @@ static void pcie_cap_fill_slot_lnk(PCIDevice *dev)
     pcie_cap_fill_lnk(exp_cap, s->width, s->speed, s->flitmode);
 }
 
+/*
+ * Data Link Layer Link Active of a Downstream Port.
+ *
+ * PCI Express Base Specification 5.0, 7.5.3.8: the bit returns 1b in the
+ * DL_Active state and must be implemented when Data Link Layer Link Active
+ * Reporting Capable is 1b (7.5.3.6: hardwired to 1b for a hot-plug capable
+ * Downstream Port and for one faster than 5.0 GT/s). 6.6.1: setting
+ * Secondary Bus Reset sends a hot reset, and software finds the end of the
+ * Link training that follows by polling this bit; 3.2.1: the Link leaves
+ * DL_Active for DL_Inactive after Secondary Bus Reset is set.
+ *
+ * Link training is not modelled: the Link is DL_Active while a device sits
+ * at device 0 of the secondary bus and Secondary Bus Reset is clear. That
+ * holds whichever mechanism handles hot-plug for the slot (native, ACPI or
+ * none), so it is derived from the bus rather than from hot-plug events.
+ */
+void pcie_cap_link_sync(PCIDevice *port)
+{
+    uint8_t *exp_cap;
+    bool active;
+
+    if (!pci_is_express_downstream_port(port)) {
+        return;
+    }
+    exp_cap = port->config + port->exp.exp_cap;
+    if (!(pci_get_long(exp_cap + PCI_EXP_LNKCAP) & PCI_EXP_LNKCAP_DLLLARC)) {
+        return;
+    }
+    active = pci_bridge_get_sec_bus(PCI_BRIDGE(port))->devices[0] &&
+             !(pci_get_word(port->config + PCI_BRIDGE_CONTROL) &
+               PCI_BRIDGE_CTL_BUS_RESET);
+    if (active) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
+                                   PCI_EXP_LNKSTA_DLLLA);
+    } else {
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                     PCI_EXP_LNKSTA_DLLLA);
+    }
+}
+
 int pcie_cap_init(PCIDevice *dev, uint8_t offset,
                   uint8_t type, uint8_t port,
                   Error **errp)
@@ -805,6 +845,8 @@ void pcie_cap_slot_reset(PCIDevice *dev)
 
     pcie_cap_update_power(dev);
     hotplug_event_update_event_status(dev);
+    /* The reset of the Port clears Secondary Bus Reset. */
+    pcie_cap_link_sync(dev);
 }
 
 void pcie_cap_slot_get(PCIDevice *dev, uint16_t *slt_ctl, uint16_t *slt_sta)

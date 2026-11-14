@@ -344,17 +344,32 @@ static void amdvi_encode_event(uint64_t *evt, uint16_t devid, uint64_t addr,
     amdvi_setevent_bits(evt, info, 48, 16);
     amdvi_setevent_bits(evt, addr, 64, 64);
 }
-/* log an error encountered during a page walk
+/*
+ * Log an IO_PAGE_FAULT for a memory request that failed its page walk
+ * (AMD IOMMU spec 48882 2.5.3, Figure 56 and Table 57).
  *
- * @addr: virtual address in translation request
+ * @addr: DVA the device was attempting to access
+ * @present: the walk reached a present page, so the request lacked permission
+ * @write: the request was a write
  */
-static void amdvi_page_fault(AMDVIState *s, uint16_t devid,
-                             hwaddr addr, uint16_t info)
+static void amdvi_page_fault(AMDVIAddressSpace *as, uint64_t *dte, hwaddr addr,
+                             bool present, bool write)
 {
+    AMDVIState *s = as->iommu_state;
+    uint16_t devid = PCI_BUILD_BDF(pci_bus_num(as->bus), as->devfn);
+    uint16_t info = AMDVI_EVENT_IOPF;
     uint64_t evt[2];
 
-    info |= AMDVI_EVENT_IOPF_I | AMDVI_EVENT_IOPF;
+    /* I stays 0 (memory request); PE and RW are only meaningful with PR */
+    if (present) {
+        info |= AMDVI_EVENT_IOPF_PR | AMDVI_EVENT_IOPF_PE;
+        if (write) {
+            info |= AMDVI_EVENT_IOPF_RW;
+        }
+    }
     amdvi_encode_event(evt, devid, addr, info);
+    /* D/P[15:0]: the DomainID from the Device Table Entry */
+    amdvi_setevent_bits(evt, dte[1] & AMDVI_DEV_DOMID_ID_MASK, 32, 16);
     amdvi_log_event(s, evt);
     pci_word_test_and_set_mask(s->pci->dev.config + PCI_STATUS,
             PCI_STATUS_SIG_TARGET_ABORT);
@@ -1931,7 +1946,9 @@ static void amdvi_page_walk(AMDVIAddressSpace *as, uint64_t *dte,
     if (fetch_ret < 0 || !IOMMU_PTE_PRESENT(pte) ||
         perms != (perms & amdvi_get_perms(pte))) {
 
-        amdvi_page_fault(as->iommu_state, as->devfn, addr, perms);
+        amdvi_page_fault(as, dte, addr,
+                         fetch_ret >= 0 && IOMMU_PTE_PRESENT(pte),
+                         perms & IOMMU_WO);
         trace_amdvi_page_fault(addr);
         return;
     }

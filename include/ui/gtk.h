@@ -142,6 +142,7 @@ struct GtkDisplayState {
 
     GdkCursor *null_cursor;
     Notifier mouse_mode_notifier;
+    QEMUBH *mouse_mode_bh;
     VMChangeStateEntry *vmse;
     Notifier console_notifier;
     gboolean free_scale;

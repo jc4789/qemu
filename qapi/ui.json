@@ -1295,6 +1295,9 @@
 # @scale: Set preferred scale of the display.  Defaults to 1.0.
 #     (Since 10.1)
 #
+# @maximized: Open the main window maximized.  Defaults to "off".
+#     (Since 11.2)
+#
 # Since: 2.12
 ##
 { 'struct'  : 'DisplayGTK',
@@ -1304,7 +1307,8 @@
                 '*show-tabs'         : 'bool',
                 '*show-menubar'      : 'bool',
                 '*keep-aspect-ratio' : 'bool',
-                '*scale'             : 'number'  } }
+                '*scale'             : 'number',
+                '*maximized'         : 'bool'  } }
 
 ##
 # @DisplayEGLHeadless:

@@ -2258,6 +2258,7 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
     "-display gtk[,clipboard=on|off][,full-screen=on|off][,gl=on|off]\n"
     "            [,grab-on-hover=on|off][,show-tabs=on|off][,show-cursor=on|off]\n"
     "            [,window-close=on|off][,show-menubar=on|off][,zoom-to-fit=on|off]\n"
+    "            [,maximized=on|off]\n"
 #endif
 #if defined(CONFIG_VNC)
     "-display vnc=<display>[,<optargs>]\n"
@@ -2362,6 +2363,8 @@ SRST
 
         ``zoom-to-fit=on|off`` : Expand video output to the window size,
                                  defaults to "off"
+
+        ``maximized=on|off`` : Open the main window maximized, defaults to "off"
 
     ``curses[,charset=<encoding>]``
         Display video output via curses. For graphics device models

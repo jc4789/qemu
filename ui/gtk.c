@@ -2919,6 +2919,10 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
         opts->full_screen) {
         gtk_menu_item_activate(GTK_MENU_ITEM(s->full_screen_item));
     }
+    if (opts->u.gtk.has_maximized &&
+        opts->u.gtk.maximized) {
+        gtk_window_maximize(GTK_WINDOW(s->window));
+    }
     if (opts->u.gtk.has_grab_on_hover &&
         opts->u.gtk.grab_on_hover) {
         gtk_menu_item_activate(GTK_MENU_ITEM(s->grab_on_hover_item));

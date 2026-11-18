@@ -303,3 +303,8 @@ source macio/Kconfig
 
 config QCOM_QDSP6SS_CLK
     bool
+
+config KF3
+    bool
+    default y if TEST_DEVICES
+    depends on PCI

@@ -509,3 +509,5 @@ option('tcg_tests_cross_cc_xtensaeb', type: 'string',
        description: 'cc for xtensaeb tcg tests')
 option('tcg_tests_cross_cflags_xtensaeb', type: 'string',
        description: 'cflags for xtensaeb tcg tests')
+option('kf3_archive', type : 'string', value : '',
+       description: 'kayfabe の libkf_qemu.a（kf3-gpu の装置。空なら組まない）')

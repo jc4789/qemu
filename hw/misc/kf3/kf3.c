@@ -209,6 +209,10 @@ struct Kf3State {
     /* ★ ABI 16 (docs/design/V3_DISPLAY.md sec. 8.16, OWNER_RULINGS sec. M): the cap on every head's
      * emulated vblank tick (whole Hz; 0 = unset: 75, today's EDID). Rust validates it by name. */
     uint32_t display_max_fps;
+    /* ABI 31: xres・yres プロパティ。仮想モニターの優先モードの大きさ（0 は未設定で 1920x1080）。
+     * Rust が値を確かめ、受けられない値は理由を付けて断る。 */
+    uint32_t xres;
+    uint32_t yres;
     /* ★ ABI 16: the console's on-demand refresh (gfx_update is asynchronous) — the descriptor the
      * display worker signals when a request was served, and a 1 s backstop so a screendump never
      * waits on a worker that cannot answer. Main loop only. */
@@ -1604,7 +1608,8 @@ static void kf3_dev_realize(PCIDevice *pci, Error **errp)
     const char *vm_id = (s->vm_id && s->vm_id[0]) ? s->vm_id : qemu_vm_id;
     int32_t realize_rc = kf3_realize(s->gpu_minor, s->fb_mb, s->bar1_size, s->bar2_size, s->guest_driver, s->display ? 1 : 0,
                     s->gop ? 1 : 0, s->x11_dispsw ? 1 : 0, broker_word, s->display_max_fps, s->gop_efi,
-                    s->gpu_uuid, vm_id, (uint32_t)pci->devfn, s->channel_budget, s->user_view_keep, &s->h, err, sizeof(err));
+                    s->gpu_uuid, vm_id, (uint32_t)pci->devfn, s->channel_budget, s->user_view_keep,
+                    s->xres, s->yres, &s->h, err, sizeof(err));
     g_free(qemu_vm_id); /* Rust copied what it keeps during the call */
     if (realize_rc != 0) {
         error_setg(errp, "kf3: realize refused: %s", err);
@@ -1983,6 +1988,12 @@ static const Property kf3_properties[] = {
      * EDID, byte for byte. 24..75 sets the cap and the monitor's preferred rate; below 24, above 75
      * (owner decision D3) or without display=on, realize is refused by name. */
     DEFINE_PROP_UINT32("display-max-fps", Kf3State, display_max_fps, 0),
+    /* ABI 31: 仮想モニターの優先モードの大きさ（xres は幅、yres は高さ）。0 (default) は未設定で
+     * 1920x1080。二つとも与えるか二つとも与えない。display=on が要り、幅は 8 の倍数。接続口の
+     * pixel clock の上限を超える大きさと、EDID の detailed timing descriptor で表せない大きさは、
+     * realize が理由を付けて断る。 */
+    DEFINE_PROP_UINT32("xres", Kf3State, xres, 0),
+    DEFINE_PROP_UINT32("yres", Kf3State, yres, 0),
     /* ★ ABI 24, DIAGNOSTIC (2026-10-09, OWNER_RULINGS.md sec. X; unset = off): the VFIO reference's
      * GSP observer on this device — vfio-pci's property name, the same code (hw/vfio/gsp-observer.c,
      * tools/vfio-gsp-observer) and the same output file format. A fresh path (created O_EXCL). The

@@ -70,7 +70,9 @@
 /* 30 (2026-10-15, claude/perf-fix-20261015, docs/design/V3_WINDOWS_PERF_20261015.md): kf3_realize gains
  * user_view_keep (the user-view-keep property: CPU views of the store each USER-ring channel keeps armed;
  * 0 = the default, 16) after channel_budget. */
-#define KF3_ABI 30
+/* 31 (2026-11-27): kf3_realize は user_view_keep の後に xres・yres を受ける（xres・yres プロパティ、
+ * 仮想モニターの優先モードの大きさ。0 は未設定で 1920x1080）。 */
+#define KF3_ABI 31
 #define KF3_BROKER_ON 1u
 #define KF3_BROKER_VRAM_AUTO 0u
 #define KF3_BROKER_VRAM_ON 1u
@@ -168,12 +170,15 @@ uint32_t kf3_abi_version(void);
  * ABI 19: gop_efi is a signed copy of the embedded GOP driver or NULL; needs gop=1.
  * ABI 22: gpu_uuid is the gpu-uuid property (auto|random|host|GPU-xxxxxxxx-...; NULL = auto);
  * vm_id is the VM's identity text (the vm-id property, else QEMU's -uuid, else NULL);
- * pci_devfn is the device's guest PCI devfn. Rust validates all three and refuses by name. */
+ * pci_devfn is the device's guest PCI devfn. Rust validates all three and refuses by name.
+ * ABI 31: xres・yres は仮想モニターの優先モードの大きさ（0 は未設定で 1920x1080）。二つとも与えるか
+ * 二つとも 0 で、display=1 が要る。受けられない値は Rust が理由を付けて断る。 */
 int32_t kf3_realize(uint32_t gpu_minor, uint64_t fb_mb, uint64_t bar1_bytes, uint64_t bar2_bytes,
                     const char *guest_driver, uint32_t display, uint32_t gop, uint32_t x11_dispsw,
                     uint32_t display_broker,
                     uint32_t display_max_fps, const char *gop_efi,
-                    const char *gpu_uuid, const char *vm_id, uint32_t pci_devfn, uint32_t channel_budget, uint32_t user_view_keep, void **out,
+                    const char *gpu_uuid, const char *vm_id, uint32_t pci_devfn, uint32_t channel_budget, uint32_t user_view_keep,
+                    uint32_t xres, uint32_t yres, void **out,
                     char *err, size_t err_len);
 int32_t kf3_identity(void *h, Kf3Identity *out);
 /* ★ ABI 7: config-space words the guest reads by config cycle (Hopper+ PCIe link caps). */

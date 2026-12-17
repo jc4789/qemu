@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later */
+/* Copyright (c) 2026 Reindert Pelsma */
 /*
  * kf3_gop.h — the boot display's one rule about QEMU's own ROM properties (docs/design/V3_DISPLAY.md
  * §4.11.12). Pure C, no QEMU types, so crates/kf-qemu/tests/gop_rom_knobs.rs compiles and runs it

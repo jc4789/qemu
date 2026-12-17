@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later */
+/* Copyright (c) 2026 Reindert Pelsma */
+/* Copyright (c) 2026 Nocturne contributors */
 /*
  * kf3-gpu — the v3 kayfabe device (THE_ARCHITECTURE_v3.md §1-§2, docs/design/V3_BUILD.md).
  *

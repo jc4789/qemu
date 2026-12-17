@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later */
+/* Copyright (c) 2026 Reindert Pelsma */
 #ifndef KF3_GUEST_RAM_H
 #define KF3_GUEST_RAM_H
 /* Use the flat section's effective permission, including read-only parents and

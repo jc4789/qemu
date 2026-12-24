@@ -55,6 +55,8 @@ struct AMDVIAddressSpace {
     IOVATree *iova_tree;
     /* DMA address translation active */
     bool addr_translation;
+    /* No translation is in the shadow: the DTE does not allow a page walk */
+    bool shadow_dropped;
 };
 
 /* AMDVI cache entry */
@@ -526,6 +528,28 @@ static gboolean amdvi_iotlb_remove_by_devid(gpointer key, gpointer value,
     return entry->devid == devid;
 }
 
+/*
+ * Remove what the IOTLB holds for a device that its DTE no longer leads to:
+ * the entries of another domain, and all of them if the DTE does not call for
+ * a page walk. Translations are cached per DomainID (AMD IOMMU spec 48882
+ * 2.4.2), so entries of the same domain stay until the guest invalidates them.
+ */
+typedef struct AMDVIIOTLBKeep {
+    uint16_t devid;
+    uint16_t domid;
+    bool walk;
+} AMDVIIOTLBKeep;
+
+static gboolean amdvi_iotlb_remove_unreachable(gpointer key, gpointer value,
+                                               gpointer user_data)
+{
+    AMDVIIOTLBEntry *entry = value;
+    AMDVIIOTLBKeep *keep = user_data;
+
+    return entry->devid == keep->devid &&
+           (!keep->walk || entry->domid != keep->domid);
+}
+
 static void amdvi_iotlb_remove_page(AMDVIState *s, hwaddr addr,
                                     uint64_t devid)
 {
@@ -764,6 +788,7 @@ static int amdvi_get_top_pt_level_and_perms(hwaddr address, uint64_t dte,
 /*
  * Helper function to fetch a PTE using AMD v1 pgtable format.
  * On successful page walk, returns 0 and pte parameter points to a valid PTE.
+ * perms is what the DTE and every level of the walk allow together.
  * On failure, returns:
  * -AMDVI_FR_PT_ROOT_INV: A page walk is not possible due to conditions like DTE
  *      with invalid permissions, Page Table Root can not be read from DTE, or a
@@ -773,11 +798,11 @@ static int amdvi_get_top_pt_level_and_perms(hwaddr address, uint64_t dte,
  *      lower level entries in the Page Table could not be read.
  */
 static int fetch_pte(AMDVIAddressSpace *as, hwaddr address, uint64_t dte,
-                          uint64_t *pte, hwaddr *page_size)
+                          uint64_t *pte, hwaddr *page_size,
+                          IOMMUAccessFlags *perms)
 {
     uint64_t pte_addr;
     uint8_t pt_level, next_pt_level;
-    IOMMUAccessFlags perms;
     int ret;
 
     *page_size = 0;
@@ -786,7 +811,7 @@ static int fetch_pte(AMDVIAddressSpace *as, hwaddr address, uint64_t dte,
      * Verify the DTE is properly configured before page walk, and extract
      * top pagetable level and permissions.
      */
-    ret = amdvi_get_top_pt_level_and_perms(address, dte, &pt_level, &perms);
+    ret = amdvi_get_top_pt_level_and_perms(address, dte, &pt_level, perms);
     if (ret < 0) {
         return ret;
     }
@@ -820,8 +845,8 @@ static int fetch_pte(AMDVIAddressSpace *as, hwaddr address, uint64_t dte,
     while (pt_level > 0) {
 
         /* Permission bits are ANDed at every level, including the DTE */
-        perms &= amdvi_get_perms(*pte);
-        if (perms == IOMMU_NONE) {
+        *perms &= amdvi_get_perms(*pte);
+        if (*perms == IOMMU_NONE) {
             return 0;
         }
 
@@ -960,12 +985,13 @@ static void amdvi_sync_shadow_page_table_range(AMDVIAddressSpace *as,
     hwaddr iova = addr;
     hwaddr end = iova + size - 1;
 
+    IOMMUAccessFlags perms;
     uint64_t pte;
     int ret;
 
     while (iova < end) {
 
-        ret = fetch_pte(as, iova, dte[0], &pte, &pagesize);
+        ret = fetch_pte(as, iova, dte[0], &pte, &pagesize, &perms);
 
         if (ret == -AMDVI_FR_PT_ROOT_INV) {
             /*
@@ -995,7 +1021,7 @@ static void amdvi_sync_shadow_page_table_range(AMDVIAddressSpace *as,
         event.entry.translated_addr = (pte & AMDVI_DEV_PT_ROOT_MASK) &
                                       page_mask;
         event.entry.addr_mask = ~page_mask;
-        event.entry.perm = amdvi_get_perms(pte);
+        event.entry.perm = perms;
 
         /*
          * In cases where the leaf PTE is not found, or it has invalid
@@ -1222,12 +1248,13 @@ static void enable_dma_mode(AMDVIAddressSpace *as, bool inval_current)
         }
     }
 
-    if (as->addr_translation) {
+    if (as->addr_translation && as->shadow_dropped == inval_current) {
         return;
     }
 
     /* Installing DTE enabling translation, activate region */
     as->addr_translation = true;
+    as->shadow_dropped = inval_current;
     amdvi_switch_address_space(as);
     /* Sync shadow page tables */
     amdvi_address_space_sync(as);
@@ -1262,31 +1289,43 @@ static void enable_nodma_mode(AMDVIAddressSpace *as)
  * enable the corresponding IOMMU memory region to allow for DMA translation if
  * appropriate.
  */
-static void amdvi_update_addr_translation_mode(AMDVIState *s, uint16_t devid)
+static void amdvi_update_addr_translation_mode(AMDVIAddressSpace *as)
 {
-    uint8_t dte_mode;
-    AMDVIAddressSpace *as;
+    AMDVIState *s = as->iommu_state;
+    AMDVIIOTLBKeep keep = {
+        .devid = PCI_BUILD_BDF(pci_bus_num(as->bus), as->devfn),
+    };
     uint64_t dte[4] = { 0 };
     int ret;
 
-    as = amdvi_get_as_by_devid(s, devid);
-    if (!as) {
+    if (!s->enabled) {
+        /* Nothing is translated or refused, whatever the Device Table says */
+        enable_nodma_mode(as);
         return;
     }
 
     ret = amdvi_as_to_dte(as, dte);
 
-    if (!ret) {
-        dte_mode = (dte[0] >> AMDVI_DEV_MODE_RSHIFT) & AMDVI_DEV_MODE_MASK;
-    }
+    keep.walk = !ret && get_pte_translation_mode(dte[0]);
+    keep.domid = dte[1] & AMDVI_DEV_DOMID_ID_MASK;
+    g_hash_table_foreach_remove(s->iotlb, amdvi_iotlb_remove_unreachable,
+                                &keep);
 
     switch (ret) {
     case 0:
         /* DTE was successfully retrieved */
-        if (!dte_mode) {
-            enable_nodma_mode(as); /* DTE[V]=1 && DTE[Mode]=0 => passthrough */
-        } else {
+        if (keep.walk) {
             enable_dma_mode(as, false); /* Enable DMA translation */
+        } else if (amdvi_get_perms(dte[0]) == IOMMU_RW) {
+            enable_nodma_mode(as); /* DTE[Mode]=0, IR=1, IW=1 => passthrough */
+        } else {
+            /*
+             * DTE[Mode]=0 with IR=0 or IW=0: there are no page tables and the
+             * two bits alone refuse the access (AMD IOMMU spec 48882 Table 7),
+             * which amdvi_page_walk() does for each request. The shadow page
+             * tables stay empty, so a host device is refused both accesses.
+             */
+            enable_dma_mode(as, true);
         }
         break;
     case -AMDVI_FR_DTE_V:
@@ -1302,6 +1341,27 @@ static void amdvi_update_addr_translation_mode(AMDVIState *s, uint16_t devid)
         enable_dma_mode(as, true);
         break;
     }
+}
+
+/*
+ * The IOMMU reads the DTE of a device at its first request after the IOMMU is
+ * enabled, and again after INVALIDATE_IOMMU_ALL: no command names the device.
+ */
+static void amdvi_update_addr_translation_mode_all(AMDVIState *s)
+{
+    AMDVIAddressSpace *as;
+    GHashTableIter as_it;
+
+    if (!s->dma_remap) {
+        return;
+    }
+
+    memory_region_transaction_begin();
+    g_hash_table_iter_init(&as_it, s->address_spaces);
+    while (g_hash_table_iter_next(&as_it, NULL, (void **)&as)) {
+        amdvi_update_addr_translation_mode(as);
+    }
+    memory_region_transaction_commit();
 }
 
 /* log error without aborting since linux seems to be using reserved bits */
@@ -1324,7 +1384,11 @@ static void amdvi_inval_devtab_entry(AMDVIState *s, uint64_t *cmd)
      * for paging or not, and configure the corresponding memory regions.
      */
     if (s->dma_remap) {
-        amdvi_update_addr_translation_mode(s, devid);
+        AMDVIAddressSpace *as = amdvi_get_as_by_devid(s, devid);
+
+        if (as) {
+            amdvi_update_addr_translation_mode(as);
+        }
     }
 }
 
@@ -1356,6 +1420,7 @@ static void amdvi_inval_all(AMDVIState *s, uint64_t *cmd)
     amdvi_intremap_inval_notify_all(s, true, 0, 0);
 
     amdvi_iotlb_reset(s);
+    amdvi_update_addr_translation_mode_all(s);
 
     /*
      * Fully replay the address space i.e. send both UNMAP and MAP events in
@@ -1669,6 +1734,7 @@ static uint64_t amdvi_mmio_read(void *opaque, hwaddr addr, unsigned size)
 static void amdvi_handle_control_write(AMDVIState *s)
 {
     uint64_t control = amdvi_readq(s, AMDVI_MMIO_CONTROL);
+    bool was_enabled = s->enabled;
     s->enabled = !!(control & AMDVI_MMIO_CONTROL_AMDVIEN);
 
     s->evtlog_enabled = s->enabled && !!(control &
@@ -1704,6 +1770,9 @@ static void amdvi_handle_control_write(AMDVIState *s)
     }
 
     trace_amdvi_control_status(control);
+    if (s->enabled != was_enabled) {
+        amdvi_update_addr_translation_mode_all(s);
+    }
     amdvi_cmdbuf_run(s);
 }
 
@@ -1910,6 +1979,7 @@ static void amdvi_page_walk(AMDVIAddressSpace *as, uint64_t *dte,
                             hwaddr addr)
 {
     hwaddr page_mask, pagesize = 0;
+    IOMMUAccessFlags allowed;
     uint8_t mode;
     uint64_t pte;
     int fetch_ret;
@@ -1936,7 +2006,7 @@ static void amdvi_page_walk(AMDVIAddressSpace *as, uint64_t *dte,
     }
 
     /* Attempt to fetch the PTE to determine if a valid mapping exists */
-    fetch_ret = fetch_pte(as, addr, dte[0], &pte, &pagesize);
+    fetch_ret = fetch_pte(as, addr, dte[0], &pte, &pagesize, &allowed);
 
     /*
      * If walking the page table results in an error of any type, returns an
@@ -1944,7 +2014,7 @@ static void amdvi_page_walk(AMDVIAddressSpace *as, uint64_t *dte,
      * there is no translation available.
      */
     if (fetch_ret < 0 || !IOMMU_PTE_PRESENT(pte) ||
-        perms != (perms & amdvi_get_perms(pte))) {
+        perms != (perms & allowed)) {
 
         amdvi_page_fault(as, dte, addr,
                          fetch_ret >= 0 && IOMMU_PTE_PRESENT(pte),
@@ -1957,18 +2027,24 @@ static void amdvi_page_walk(AMDVIAddressSpace *as, uint64_t *dte,
     assert(pagesize);
     page_mask = ~(pagesize - 1);
 
-    /* get access permissions from pte */
     ret->iova = addr & page_mask;
     ret->translated_addr = (pte & AMDVI_DEV_PT_ROOT_MASK) & page_mask;
     ret->addr_mask = ~page_mask;
-    ret->perm = amdvi_get_perms(pte);
+    ret->perm = allowed;
     return;
 
 no_remap:
+    /* There are no page tables: DTE[IR] and DTE[IW] define the permissions */
+    allowed = amdvi_get_perms(dte[0]);
+    if (perms != (perms & allowed)) {
+        amdvi_page_fault(as, dte, addr, true, perms & IOMMU_WO);
+        trace_amdvi_page_fault(addr);
+        return;
+    }
     ret->iova = addr & AMDVI_PAGE_MASK_4K;
     ret->translated_addr = addr & AMDVI_PAGE_MASK_4K;
     ret->addr_mask = ~AMDVI_PAGE_MASK_4K;
-    ret->perm = amdvi_get_perms(dte[0]);
+    ret->perm = allowed;
 }
 
 static void amdvi_do_translate(AMDVIAddressSpace *as, hwaddr addr,
@@ -1977,10 +2053,12 @@ static void amdvi_do_translate(AMDVIAddressSpace *as, hwaddr addr,
     AMDVIState *s = as->iommu_state;
     uint16_t devid = PCI_BUILD_BDF(pci_bus_num(as->bus), as->devfn);
     AMDVIIOTLBEntry *iotlb_entry = amdvi_iotlb_lookup(s, addr, devid);
+    unsigned perms = is_write ? AMDVI_PERM_WRITE : AMDVI_PERM_READ;
     uint64_t entry[4];
     int dte_ret;
 
-    if (iotlb_entry) {
+    /* A request the cached entry does not allow is walked, to log its fault */
+    if (iotlb_entry && (iotlb_entry->perms & perms)) {
         trace_amdvi_iotlb_hit(PCI_BUS_NUM(devid), PCI_SLOT(devid),
                 PCI_FUNC(devid), addr, iotlb_entry->translated_addr);
         ret->iova = addr & ~iotlb_entry->page_mask;
@@ -2000,8 +2078,7 @@ static void amdvi_do_translate(AMDVIAddressSpace *as, hwaddr addr,
         return;
     }
 
-    amdvi_page_walk(as, entry, ret,
-                    is_write ? AMDVI_PERM_WRITE : AMDVI_PERM_READ, addr);
+    amdvi_page_walk(as, entry, ret, perms, addr);
 
     amdvi_update_iotlb(s, devid, addr, *ret,
                        entry[1] & AMDVI_DEV_DOMID_ID_MASK);

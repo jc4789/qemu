@@ -1370,6 +1370,36 @@ static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
     return CC_SUCCESS;
 }
 
+/*
+ * Put the dequeue pointer of every ring of the endpoint back to its first
+ * transfer that has not finished: the endpoint picks up there the next time
+ * its doorbell is rung.
+ */
+static void xhci_ep_rewind(XHCIState *xhci, XHCIEPContext *epctx)
+{
+    XHCITransfer *xfer;
+
+    QTAILQ_FOREACH_REVERSE(xfer, &epctx->transfers, next) {
+        XHCIStreamContext *sctx = NULL;
+        XHCIRing *ring = &epctx->ring;
+
+        if (!xfer->running_async && !xfer->running_retry) {
+            continue;
+        }
+        if (epctx->nr_pstreams) {
+            uint32_t err;
+            sctx = xhci_find_stream(epctx, xfer->streamid, &err);
+            if (sctx == NULL) {
+                continue;
+            }
+            ring = &sctx->ring;
+        }
+        ring->dequeue = xfer->trbs[0].addr;
+        ring->ccs = xfer->trbs[0].ccs;
+        xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
+    }
+}
+
 static TRBCCode xhci_stop_ep(XHCIState *xhci, unsigned int slotid,
                              unsigned int epid)
 {
@@ -1391,12 +1421,10 @@ static TRBCCode xhci_stop_ep(XHCIState *xhci, unsigned int slotid,
         return CC_EP_NOT_ENABLED_ERROR;
     }
 
-    if (xhci_ep_nuke_xfers(xhci, slotid, epid, CC_STOPPED) > 0) {
-        DPRINTF("xhci: FIXME: endpoint stopped w/ xfers running, "
-                "data might be lost\n");
-    }
-
     epctx = slot->eps[epid-1];
+
+    xhci_ep_rewind(xhci, epctx);
+    xhci_ep_nuke_xfers(xhci, slotid, epid, CC_STOPPED);
 
     xhci_set_ep_state(xhci, epctx, NULL, EP_STOPPED);
 
@@ -3711,6 +3739,7 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
                                  unsigned int stream)
 {
     XHCIState *xhci = container_of(bus, XHCIState, bus);
+    XHCIEPContext *epctx;
     int slotid;
     bool prev_engaged;
 
@@ -3719,6 +3748,11 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
     if (slotid == 0 || slotid > xhci->numslots ||
         !xhci->slots[slotid - 1].enabled) {
         DPRINTF("%s: oops, no slot for dev %d\n", __func__, ep->dev->addr);
+        return;
+    }
+    /* A stopped endpoint stays stopped until its doorbell is rung. */
+    epctx = xhci->slots[slotid - 1].eps[xhci_find_epid(ep) - 1];
+    if (!epctx || epctx->state != EP_RUNNING) {
         return;
     }
     prev_engaged = xhci_engage_reentrancy_guard(xhci);

@@ -1121,6 +1121,11 @@ typedef struct QEMU_PACKED NvmePSD {
     uint8_t     resv[16];
 } NvmePSD;
 
+/* NvmePSD.reserved */
+#define NVME_PSD_NOPS (1 << 9)
+
+#define NVME_MAX_POWER_STATES 32
+
 #define NVME_CONTROLLER_LIST_SIZE 2048
 #define NVME_IDENTIFY_DATA_SIZE 4096
 
@@ -1195,7 +1200,8 @@ typedef struct QEMU_PACKED NvmeIdCtrl {
     uint16_t    mntmt;
     uint16_t    mxtmt;
     uint32_t    sanicap;
-    uint8_t     rsvd332[6];
+    uint32_t    hmminds;
+    uint16_t    hmmaxd;
     uint16_t    nsetidmax;
     uint16_t    endgidmax;
     uint8_t     rsvd342[170];
@@ -1243,6 +1249,7 @@ enum NvmeIdCtrlOaes {
 };
 
 enum NvmeIdCtrlCtratt {
+    NVME_CTRATT_NOPSPM  = 1 <<  1,
     NVME_CTRATT_ENDGRPS = 1 <<  4,
     NVME_CTRATT_ELBAS   = 1 << 15,
     NVME_CTRATT_MEM     = 1 << 16,
@@ -1286,6 +1293,7 @@ enum NvmeIdctrlVwc {
     NVME_VWC_NSID_BROADCAST_RESERVED    = 1 << 1,
     NVME_VWC_NSID_BROADCAST_CTRL_SPEC   = 2 << 1,
     NVME_VWC_NSID_BROADCAST_SUPPORT     = 3 << 1,
+    NVME_VWC_NSID_BROADCAST_MASK        = 3 << 1,
 };
 
 enum NvmeIdCtrlFrmw {
@@ -1364,7 +1372,11 @@ enum NvmeFeatureIds {
     NVME_INTERRUPT_VECTOR_CONF      = 0x9,
     NVME_WRITE_ATOMICITY            = 0xa,
     NVME_ASYNCHRONOUS_EVENT_CONF    = 0xb,
+    NVME_AUTONOMOUS_POWER_STATE     = 0xc,
+    NVME_HOST_MEMORY_BUFFER         = 0xd,
     NVME_TIMESTAMP                  = 0xe,
+    NVME_HOST_CONTROLLED_THERMAL    = 0x10,
+    NVME_NON_OPERATIONAL_POWER      = 0x11,
     NVME_HOST_BEHAVIOR_SUPPORT      = 0x16,
     NVME_COMMAND_SET_PROFILE        = 0x19,
     NVME_FDP_MODE                   = 0x1d,

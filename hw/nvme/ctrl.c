@@ -232,6 +232,8 @@
 #define NVME_VF_RES_GRANULARITY 1
 #define NVME_VF_OFFSET 0x1
 #define NVME_VF_STRIDE 1
+#define NVME_CAP_TO_UNIT_MS 500
+#define NVME_CAP_TO_DEFAULT 0xf
 
 #define NVME_GUEST_ERR(trace, fmt, ...) \
     do { \
@@ -251,7 +253,11 @@ static const bool nvme_feature_support[NVME_FID_MAX] = {
     [NVME_INTERRUPT_VECTOR_CONF]    = true,
     [NVME_WRITE_ATOMICITY]          = true,
     [NVME_ASYNCHRONOUS_EVENT_CONF]  = true,
+    [NVME_AUTONOMOUS_POWER_STATE]   = true,
+    [NVME_HOST_MEMORY_BUFFER]       = true,
     [NVME_TIMESTAMP]                = true,
+    [NVME_HOST_CONTROLLED_THERMAL]  = true,
+    [NVME_NON_OPERATIONAL_POWER]    = true,
     [NVME_HOST_BEHAVIOR_SUPPORT]    = true,
     [NVME_COMMAND_SET_PROFILE]      = true,
     [NVME_FDP_MODE]                 = true,
@@ -260,13 +266,18 @@ static const bool nvme_feature_support[NVME_FID_MAX] = {
 };
 
 static const uint32_t nvme_feature_cap[NVME_FID_MAX] = {
+    [NVME_POWER_MANAGEMENT]         = NVME_FEAT_CAP_CHANGE,
     [NVME_TEMPERATURE_THRESHOLD]    = NVME_FEAT_CAP_CHANGE,
     [NVME_ERROR_RECOVERY]           = NVME_FEAT_CAP_CHANGE | NVME_FEAT_CAP_NS,
     [NVME_VOLATILE_WRITE_CACHE]     = NVME_FEAT_CAP_CHANGE,
     [NVME_NUMBER_OF_QUEUES]         = NVME_FEAT_CAP_CHANGE,
     [NVME_WRITE_ATOMICITY]          = NVME_FEAT_CAP_CHANGE,
     [NVME_ASYNCHRONOUS_EVENT_CONF]  = NVME_FEAT_CAP_CHANGE,
+    [NVME_AUTONOMOUS_POWER_STATE]   = NVME_FEAT_CAP_CHANGE,
+    [NVME_HOST_MEMORY_BUFFER]       = NVME_FEAT_CAP_CHANGE,
     [NVME_TIMESTAMP]                = NVME_FEAT_CAP_CHANGE,
+    [NVME_HOST_CONTROLLED_THERMAL]  = NVME_FEAT_CAP_CHANGE,
+    [NVME_NON_OPERATIONAL_POWER]    = NVME_FEAT_CAP_CHANGE,
     [NVME_HOST_BEHAVIOR_SUPPORT]    = NVME_FEAT_CAP_CHANGE,
     [NVME_COMMAND_SET_PROFILE]      = NVME_FEAT_CAP_CHANGE,
     [NVME_FDP_MODE]                 = NVME_FEAT_CAP_CHANGE,
@@ -620,7 +631,7 @@ static int nvme_addr_write(NvmeCtrl *n, hwaddr addr, const void *buf, int size)
 static bool nvme_nsid_valid(NvmeCtrl *n, uint32_t nsid)
 {
     return nsid &&
-        (nsid == NVME_NSID_BROADCAST || nsid <= NVME_MAX_NAMESPACES);
+        (nsid == NVME_NSID_BROADCAST || nsid <= le32_to_cpu(n->id_ctrl.nn));
 }
 
 static int nvme_check_sqid(NvmeCtrl *n, uint16_t sqid)
@@ -631,6 +642,11 @@ static int nvme_check_sqid(NvmeCtrl *n, uint16_t sqid)
 static int nvme_check_cqid(NvmeCtrl *n, uint16_t cqid)
 {
     return cqid < n->conf_ioqpairs + 1 && n->cq[cqid] != NULL ? 0 : -1;
+}
+
+static hwaddr nvme_doorbell(NvmeCtrl *n, uint16_t qid, bool cq)
+{
+    return 0x1000 + (((hwaddr)qid * 2 + cq) << (2 + n->params.dstrd));
 }
 
 static void nvme_inc_cq_tail(NvmeCQueue *cq)
@@ -719,6 +735,9 @@ static void nvme_req_clear(NvmeRequest *req)
     req->aiocb = NULL;
     memset(&req->cqe, 0x0, sizeof(req->cqe));
     req->status = NVME_SUCCESS;
+    req->owns_cid = false;
+    req->fault.hold_ns = 0;
+    req->fault.no_irq = false;
 }
 
 static inline void nvme_sg_init(NvmeCtrl *n, NvmeSg *sg, bool dma)
@@ -1521,7 +1540,12 @@ static void nvme_post_cqes(void *opaque)
     NvmeCtrl *n = cq->ctrl;
     NvmeRequest *req, *next;
     bool pending = cq->head != cq->tail;
+    bool silent = !QTAILQ_EMPTY(&cq->req_list);
     int ret;
+
+    if (nvme_standing_still(n)) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(req, &cq->req_list, entry, next) {
         NvmeSQueue *sq;
@@ -1565,6 +1589,11 @@ static void nvme_post_cqes(void *opaque)
 
         nvme_inc_cq_tail(cq);
 
+        silent &= req->fault.no_irq;
+        if (req->owns_cid) {
+            clear_bit(req->cqe.cid, sq->cids);
+        }
+
         if (QTAILQ_EMPTY(&sq->req_list) && !nvme_sq_empty(sq)) {
             qemu_bh_schedule(sq->bh);
         }
@@ -1576,13 +1605,20 @@ static void nvme_post_cqes(void *opaque)
             n->cq_pending++;
         }
 
-        nvme_irq_assert(n, cq);
+        if (!silent) {
+            nvme_irq_assert(n, cq);
+        }
     }
 }
 
-static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
     assert(cq->cqid == req->sq->cqid);
+
+    if (nvme_fault_withhold(req)) {
+        return;
+    }
+
     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
                                           le32_to_cpu(req->cqe.result),
                                           le32_to_cpu(req->cqe.dw1),
@@ -4726,6 +4762,11 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
     trace_pci_nvme_io_cmd(nvme_cid(req), nsid, nvme_sqid(req),
                           req->cmd.opcode, nvme_io_opc_str(req->cmd.opcode));
 
+    if (NVME_CMD_FLAGS_PSDT(req->cmd.flags) != NVME_PSDT_PRP &&
+        !(le32_to_cpu(n->id_ctrl.sgls) & NVME_CTRL_SGLS_SUPPORT_MASK)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
     /*
      * In the base NVM command set, Flush may apply to all namespaces
      * (indicated by NSID being set to FFFFFFFFh). But if that feature is used
@@ -4747,6 +4788,12 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
      */
 
     if (req->cmd.opcode == NVME_CMD_FLUSH) {
+        if (nsid == NVME_NSID_BROADCAST &&
+            (n->id_ctrl.vwc & NVME_VWC_NSID_BROADCAST_MASK) ==
+            NVME_VWC_NSID_BROADCAST_CTRL_SPEC) {
+            return NVME_INVALID_NSID | NVME_DNR;
+        }
+
         return nvme_flush(n, req);
     }
 
@@ -4804,7 +4851,6 @@ static void nvme_cq_notifier(EventNotifier *e)
 static int nvme_init_cq_ioeventfd(NvmeCQueue *cq)
 {
     NvmeCtrl *n = cq->ctrl;
-    uint16_t offset = (cq->cqid << 3) + (1 << 2);
     int ret;
 
     ret = event_notifier_init(&cq->notifier, 0);
@@ -4813,8 +4859,8 @@ static int nvme_init_cq_ioeventfd(NvmeCQueue *cq)
     }
 
     event_notifier_set_handler(&cq->notifier, nvme_cq_notifier);
-    memory_region_add_eventfd(&n->iomem,
-                              0x1000 + offset, 4, false, 0, &cq->notifier);
+    memory_region_add_eventfd(&n->iomem, nvme_doorbell(n, cq->cqid, true), 4,
+                              false, 0, &cq->notifier);
 
     return 0;
 }
@@ -4833,7 +4879,6 @@ static void nvme_sq_notifier(EventNotifier *e)
 static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
 {
     NvmeCtrl *n = sq->ctrl;
-    uint16_t offset = sq->sqid << 3;
     int ret;
 
     ret = event_notifier_init(&sq->notifier, 0);
@@ -4842,8 +4887,8 @@ static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
     }
 
     event_notifier_set_handler(&sq->notifier, nvme_sq_notifier);
-    memory_region_add_eventfd(&n->iomem,
-                              0x1000 + offset, 4, false, 0, &sq->notifier);
+    memory_region_add_eventfd(&n->iomem, nvme_doorbell(n, sq->sqid, false), 4,
+                              false, 0, &sq->notifier);
 
     return 0;
 }
@@ -4859,10 +4904,12 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
     while (!QTAILQ_EMPTY(&sq->out_req_list)) {
         r = QTAILQ_FIRST(&sq->out_req_list);
         r->status = status;
+        r->fault.hold_ns = 0;
 
         if (r->aiocb) {
             blk_aio_cancel(r->aiocb);
         } else {
+            nvme_fault_forget(r);
             QTAILQ_REMOVE(&sq->out_req_list, r, entry);
         }
     }
@@ -4870,17 +4917,17 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
 
 static void nvme_free_sq(NvmeSQueue *sq, NvmeCtrl *n)
 {
-    uint16_t offset = sq->sqid << 3;
-
     n->sq[sq->sqid] = NULL;
     qemu_bh_delete(sq->bh);
     if (sq->ioeventfd_enabled) {
         memory_region_del_eventfd(&n->iomem,
-                                  0x1000 + offset, 4, false, 0, &sq->notifier);
+                                  nvme_doorbell(n, sq->sqid, false), 4,
+                                  false, 0, &sq->notifier);
         event_notifier_set_handler(&sq->notifier, NULL);
         event_notifier_cleanup(&sq->notifier);
     }
     g_free(sq->io_req);
+    g_free(sq->cids);
     if (sq->sqid) {
         g_free(sq);
     }
@@ -4930,6 +4977,7 @@ static void __nvme_init_sq(NvmeSQueue *sq)
     NvmeCQueue *cq;
 
     sq->io_req = g_new0(NvmeRequest, sq->size);
+    sq->cids = bitmap_new(UINT16_MAX + 1);
 
     QTAILQ_INIT(&sq->req_list);
     QTAILQ_INIT(&sq->out_req_list);
@@ -4959,7 +5007,7 @@ static void __nvme_init_sq(NvmeSQueue *sq)
 }
 
 static void nvme_init_sq(NvmeSQueue *sq, NvmeCtrl *n, uint64_t dma_addr,
-                         uint16_t sqid, uint16_t cqid, uint16_t size)
+                         uint16_t sqid, uint16_t cqid, uint32_t size)
 {
     sq->ctrl = n;
     sq->dma_addr = dma_addr;
@@ -5098,7 +5146,11 @@ static uint16_t nvme_smart_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
-    if (nsid != 0xffffffff) {
+    if (nsid && nsid != NVME_NSID_BROADCAST) {
+        if (!(n->id_ctrl.lpa & NVME_LPA_NS_SMART)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+
         ns = nvme_ns(n, nsid);
         if (!ns) {
             return NVME_INVALID_NSID | NVME_DNR;
@@ -5209,9 +5261,10 @@ static uint16_t nvme_error_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
                                 uint64_t off, NvmeRequest *req)
 {
     uint32_t trans_len;
-    NvmeErrorLog errlog;
+    size_t size = (n->id_ctrl.elpe + 1) * sizeof(NvmeErrorLog);
+    g_autofree NvmeErrorLog *errlog = NULL;
 
-    if (off >= sizeof(errlog)) {
+    if (off >= size) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -5219,10 +5272,11 @@ static uint16_t nvme_error_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
         nvme_clear_events(n, NVME_AER_TYPE_ERROR);
     }
 
-    memset(&errlog, 0x0, sizeof(errlog));
-    trans_len = MIN(sizeof(errlog) - off, buf_len);
+    /* The controller has not recorded an error */
+    errlog = g_malloc0(size);
+    trans_len = MIN(size - off, buf_len);
 
-    return nvme_c2h(n, (uint8_t *)&errlog, trans_len, req);
+    return nvme_c2h(n, (uint8_t *)errlog + off, trans_len, req);
 }
 
 static uint16_t nvme_changed_nslist(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
@@ -5565,6 +5619,17 @@ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
+    /* Without extended data, the number of dwords has 12 bits */
+    if (!(n->id_ctrl.lpa & NVME_LPA_EXTENDED) &&
+        (numdu || numdl > 0xfff || off)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    if (!nvme_log_declared(n, lid)) {
+        trace_pci_nvme_err_invalid_log_page(nvme_cid(req), lid);
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
     trace_pci_nvme_get_log(nvme_cid(req), lid, lsp, rae, len, off);
 
     status = nvme_check_mdts(n, len);
@@ -5604,13 +5669,13 @@ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
 static void nvme_free_cq(NvmeCQueue *cq, NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
-    uint16_t offset = (cq->cqid << 3) + (1 << 2);
 
     n->cq[cq->cqid] = NULL;
     qemu_bh_delete(cq->bh);
     if (cq->ioeventfd_enabled) {
         memory_region_del_eventfd(&n->iomem,
-                                  0x1000 + offset, 4, false, 0, &cq->notifier);
+                                  nvme_doorbell(n, cq->cqid, true), 4,
+                                  false, 0, &cq->notifier);
         event_notifier_set_handler(&cq->notifier, NULL);
         event_notifier_cleanup(&cq->notifier);
     }
@@ -5676,7 +5741,7 @@ static void __nvme_init_cq(NvmeCQueue *cq)
 }
 
 static void nvme_init_cq(NvmeCQueue *cq, NvmeCtrl *n, uint64_t dma_addr,
-                         uint16_t cqid, uint16_t vector, uint16_t size,
+                         uint16_t cqid, uint16_t vector, uint32_t size,
                          uint16_t irq_enabled)
 {
     cq->ctrl = n;
@@ -6170,11 +6235,13 @@ static uint16_t nvme_identify_ns_descr_list(NvmeCtrl *n, NvmeRequest *req)
         pos += sizeof(eui64);
     }
 
-    csi.hdr.nidt = NVME_NIDT_CSI;
-    csi.hdr.nidl = NVME_NIDL_CSI;
-    csi.v = ns->csi;
-    memcpy(pos, &csi, sizeof(csi));
-    pos += sizeof(csi);
+    if (nvme_cns_declared(n, NVME_ID_CNS_IO_COMMAND_SET)) {
+        csi.hdr.nidt = NVME_NIDT_CSI;
+        csi.hdr.nidl = NVME_NIDL_CSI;
+        csi.v = ns->csi;
+        memcpy(pos, &csi, sizeof(csi));
+        pos += sizeof(csi);
+    }
 
     return nvme_c2h(n, list, sizeof(list), req);
 }
@@ -6198,6 +6265,11 @@ static uint16_t nvme_identify(NvmeCtrl *n, NvmeRequest *req)
 
     trace_pci_nvme_identify(nvme_cid(req), c->cns, le16_to_cpu(c->ctrlid),
                             c->csi);
+
+    if (!nvme_cns_declared(n, c->cns)) {
+        trace_pci_nvme_err_invalid_identify_cns(c->cns);
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
 
     switch (c->cns) {
     case NVME_ID_CNS_NS:
@@ -6276,7 +6348,9 @@ static uint16_t nvme_abort(NvmeCtrl *n, NvmeRequest *req)
 
     QTAILQ_FOREACH_SAFE(r, &sq->out_req_list, entry, next) {
         if (r->cqe.cid == cid) {
-            if (r->aiocb) {
+            if (nvme_fault_abort(r)) {
+                req->cqe.result = 0;
+            } else if (r->aiocb) {
                 r->status = NVME_CMD_ABORT_REQ;
                 blk_aio_cancel_async(r->aiocb);
             }
@@ -6423,7 +6497,11 @@ static uint16_t nvme_get_feature(NvmeCtrl *n, NvmeRequest *req)
 
     trace_pci_nvme_getfeat(nvme_cid(req), nsid, fid, sel, dw11);
 
-    if (!nvme_feature_support[fid]) {
+    if (!nvme_feature_support[fid] || !nvme_feature_declared(n, fid)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    if (sel && !(le16_to_cpu(n->id_ctrl.oncs) & NVME_ONCS_FEATURES)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -6508,6 +6586,35 @@ static uint16_t nvme_get_feature(NvmeCtrl *n, NvmeRequest *req)
     case NVME_ASYNCHRONOUS_EVENT_CONF:
         result = n->features.async_config;
         goto out;
+    case NVME_POWER_MANAGEMENT:
+        result = n->features.power;
+        goto out;
+    case NVME_AUTONOMOUS_POWER_STATE:
+        ret = nvme_c2h(n, n->features.apst_table,
+                       sizeof(n->features.apst_table), req);
+        if (ret) {
+            return ret;
+        }
+        result = n->features.apst;
+        goto out;
+    case NVME_HOST_MEMORY_BUFFER: {
+        uint8_t data[NVME_IDENTIFY_DATA_SIZE] = {};
+
+        ret = nvme_hmb_get(n, data, &result);
+        if (!ret) {
+            ret = nvme_c2h(n, data, sizeof(data), req);
+        }
+        if (ret) {
+            return ret;
+        }
+        goto out;
+    }
+    case NVME_HOST_CONTROLLED_THERMAL:
+        result = n->features.hctm;
+        goto out;
+    case NVME_NON_OPERATIONAL_POWER:
+        result = n->features.nopsc;
+        goto out;
     case NVME_TIMESTAMP:
         return nvme_get_feature_timestamp(n, req);
     case NVME_HOST_BEHAVIOR_SUPPORT:
@@ -6554,7 +6661,7 @@ defaults:
         }
 
         if (NVME_TEMP_THSEL(dw11) == NVME_TEMP_THSEL_OVER) {
-            result = NVME_TEMPERATURE_WARNING;
+            result = le16_to_cpu(n->id_ctrl.wctemp);
         }
 
         break;
@@ -6721,6 +6828,64 @@ static uint16_t nvme_set_feature_write_atomicity(NvmeCtrl *n, NvmeRequest *req)
     return NVME_SUCCESS;
 }
 
+static uint16_t nvme_set_feature_power(NvmeCtrl *n, uint32_t dw11)
+{
+    if ((dw11 & 0x1f) > n->id_ctrl.npss) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    n->features.power = dw11 & 0xff;
+    return NVME_SUCCESS;
+}
+
+static uint16_t nvme_set_feature_apst(NvmeCtrl *n, NvmeRequest *req,
+                                      uint32_t dw11)
+{
+    uint64_t table[NVME_MAX_POWER_STATES];
+    uint16_t status;
+    int i;
+
+    status = nvme_h2c(n, table, sizeof(table), req);
+    if (status) {
+        return status;
+    }
+
+    for (i = 0; i < NVME_MAX_POWER_STATES; i++) {
+        uint64_t entry = le64_to_cpu(table[i]);
+        uint8_t next = (entry >> 3) & 0x1f;
+
+        if (!((entry >> 8) & 0xffffff)) {
+            continue;
+        }
+
+        /* An idle controller moves on to a non-operational state only */
+        if (i > n->id_ctrl.npss || next > n->id_ctrl.npss ||
+            !(le16_to_cpu(n->id_ctrl.psd[next].reserved) & NVME_PSD_NOPS)) {
+            return NVME_INVALID_FIELD | NVME_DNR;
+        }
+    }
+
+    memcpy(n->features.apst_table, table, sizeof(table));
+    n->features.apst = dw11 & 1;
+    return NVME_SUCCESS;
+}
+
+static uint16_t nvme_set_feature_hctm(NvmeCtrl *n, uint32_t dw11)
+{
+    uint16_t light = dw11 >> 16, heavy = dw11 & 0xffff;
+    uint16_t least = le16_to_cpu(n->id_ctrl.mntmt);
+    uint16_t most = le16_to_cpu(n->id_ctrl.mxtmt);
+
+    if ((light && (light < least || light > most)) ||
+        (heavy && (heavy < least || heavy > most)) ||
+        (light && heavy && light >= heavy)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
+    n->features.hctm = dw11;
+    return NVME_SUCCESS;
+}
+
 static uint16_t nvme_set_feature(NvmeCtrl *n, NvmeRequest *req)
 {
     NvmeNamespace *ns = NULL;
@@ -6736,11 +6901,15 @@ static uint16_t nvme_set_feature(NvmeCtrl *n, NvmeRequest *req)
 
     trace_pci_nvme_setfeat(nvme_cid(req), nsid, fid, save, dw11);
 
+    if (save && !(le16_to_cpu(n->id_ctrl.oncs) & NVME_ONCS_FEATURES)) {
+        return NVME_INVALID_FIELD | NVME_DNR;
+    }
+
     if (save && !(nvme_feature_cap[fid] & NVME_FEAT_CAP_SAVE)) {
         return NVME_FID_NOT_SAVEABLE | NVME_DNR;
     }
 
-    if (!nvme_feature_support[fid]) {
+    if (!nvme_feature_support[fid] || !nvme_feature_declared(n, fid)) {
         return NVME_INVALID_FIELD | NVME_DNR;
     }
 
@@ -6850,6 +7019,17 @@ static uint16_t nvme_set_feature(NvmeCtrl *n, NvmeRequest *req)
         break;
     case NVME_ASYNCHRONOUS_EVENT_CONF:
         n->features.async_config = dw11;
+        break;
+    case NVME_POWER_MANAGEMENT:
+        return nvme_set_feature_power(n, dw11);
+    case NVME_AUTONOMOUS_POWER_STATE:
+        return nvme_set_feature_apst(n, req, dw11);
+    case NVME_HOST_MEMORY_BUFFER:
+        return nvme_hmb_set(n, req);
+    case NVME_HOST_CONTROLLED_THERMAL:
+        return nvme_set_feature_hctm(n, dw11);
+    case NVME_NON_OPERATIONAL_POWER:
+        n->features.nopsc = dw11 & 1;
         break;
     case NVME_TIMESTAMP:
         return nvme_set_feature_timestamp(n, req);
@@ -7958,7 +8138,8 @@ static void nvme_process_sq(void *opaque)
         nvme_update_sq_tail(sq);
     }
 
-    while (!(nvme_sq_empty(sq) || QTAILQ_EMPTY(&sq->req_list))) {
+    while (!(nvme_standing_still(n) || nvme_sq_empty(sq) ||
+             QTAILQ_EMPTY(&sq->req_list))) {
         NvmeAtomic *atomic;
         bool cmd_is_atomic;
 
@@ -8003,8 +8184,27 @@ static void nvme_process_sq(void *opaque)
             req->atomic_write = cmd_is_atomic;
         }
 
-        status = sq->sqid ? nvme_io_cmd(n, req) :
-            nvme_admin_cmd(n, req);
+        if (!nvme_hmb_use(n)) {
+            trace_pci_nvme_err_cfs();
+            stl_le_p(&n->bar.csts, NVME_CSTS_FAILED);
+            break;
+        }
+
+        if (test_and_set_bit(cmd.cid, sq->cids)) {
+            NVME_GUEST_ERR(pci_nvme_ub_cid_conflict,
+                           "command identifier in use,"
+                           " sqid=%"PRIu16", cid=%"PRIu16"",
+                           sq->sqid, le16_to_cpu(cmd.cid));
+            status = NVME_CID_CONFLICT | NVME_DNR;
+        } else {
+            req->owns_cid = true;
+
+            if (!n->fault.rules || nvme_fault_fetch(req, &status)) {
+                status = sq->sqid ? nvme_io_cmd(n, req) :
+                    nvme_admin_cmd(n, req);
+            }
+        }
+
         if (status != NVME_NO_COMPLETE) {
             req->status = status;
             nvme_enqueue_req_completion(cq, req);
@@ -8013,6 +8213,21 @@ static void nvme_process_sq(void *opaque)
         if (n->dbbuf_enabled) {
             nvme_update_sq_eventidx(sq);
             nvme_update_sq_tail(sq);
+        }
+    }
+}
+
+/* The controller goes on after it stood still */
+void nvme_kick(NvmeCtrl *n)
+{
+    int i;
+
+    for (i = 0; i < n->num_queues; i++) {
+        if (n->sq[i]) {
+            qemu_bh_schedule(n->sq[i]->bh);
+        }
+        if (n->cq[i]) {
+            qemu_bh_schedule(n->cq[i]->bh);
         }
     }
 }
@@ -8055,12 +8270,23 @@ static void nvme_activate_virt_res(NvmeCtrl *n)
     }
 }
 
+/* No feature is saveable, so each returns to its default */
+static void nvme_reset_features(NvmeCtrl *n)
+{
+    memset(&n->features, 0, sizeof(n->features));
+    n->features.temp_thresh_hi = le16_to_cpu(n->id_ctrl.wctemp);
+    n->hmb.enabled = false;
+}
+
 static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
 {
     PCIDevice *pci_dev = PCI_DEVICE(n);
     NvmeSecCtrlEntry *sctrl;
     NvmeNamespace *ns;
     int i;
+
+    n->transition = NVME_TRANSITION_NONE;
+    timer_del(n->transition_timer);
 
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
         ns = nvme_ns(n, i);
@@ -8099,6 +8325,9 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
         QTAILQ_REMOVE(&n->aer_queue, event, entry);
         g_free(event);
     }
+
+    nvme_fault_reset(n);
+    nvme_reset_features(n);
 
     if (n->params.sriov_max_vfs) {
         if (!pci_is_vf(pci_dev)) {
@@ -8244,6 +8473,95 @@ static int nvme_start_ctrl(NvmeCtrl *n)
     return 0;
 }
 
+static void nvme_finish_transition(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    NvmeTransition transition = n->transition;
+    uint32_t csts;
+
+    n->transition = NVME_TRANSITION_NONE;
+
+    switch (transition) {
+    case NVME_TRANSITION_READY:
+        if (unlikely(nvme_start_ctrl(n))) {
+            trace_pci_nvme_err_startfail();
+            csts = NVME_CSTS_FAILED;
+        } else {
+            trace_pci_nvme_mmio_start_success();
+            csts = NVME_CSTS_READY;
+        }
+        break;
+    case NVME_TRANSITION_IDLE:
+        csts = ldl_le_p(&n->bar.csts) & ~NVME_CSTS_READY;
+        break;
+    case NVME_TRANSITION_SHUT_DOWN:
+        csts = ldl_le_p(&n->bar.csts) & ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
+        csts |= NVME_CSTS_SHST_COMPLETE;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
+    stl_le_p(&n->bar.csts, csts);
+}
+
+static void nvme_start_transition(NvmeCtrl *n, NvmeTransition transition,
+                                  uint32_t delay_ms)
+{
+    n->transition = transition;
+
+    if (delay_ms) {
+        timer_mod(n->transition_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay_ms);
+    } else {
+        nvme_finish_transition(n);
+    }
+}
+
+static void nvme_write_cc(NvmeCtrl *n, uint32_t old, uint32_t new)
+{
+    uint32_t csts = ldl_le_p(&n->bar.csts);
+
+    if (NVME_CC_SHN(new) && !NVME_CC_SHN(old)) {
+        trace_pci_nvme_mmio_shutdown_set();
+        nvme_ctrl_shutdown(n);
+        csts &= ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
+        stl_le_p(&n->bar.csts, csts | NVME_CSTS_SHST_PROGRESS);
+        nvme_start_transition(n, NVME_TRANSITION_SHUT_DOWN,
+                              n->params.shutdown_delay_ms);
+    } else if (!NVME_CC_SHN(new) && NVME_CC_SHN(old)) {
+        trace_pci_nvme_mmio_shutdown_cleared();
+        csts &= ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
+        stl_le_p(&n->bar.csts, csts);
+    }
+
+    if (NVME_CC_EN(new) && !NVME_CC_EN(old)) {
+        if (csts & NVME_CSTS_READY) {
+            NVME_GUEST_ERR(pci_nvme_ub_enable_while_ready,
+                           "CC.EN set before CSTS.RDY was cleared");
+            return;
+        }
+
+        nvme_start_transition(n, NVME_TRANSITION_READY,
+                              n->params.ready_delay_ms);
+    } else if (!NVME_CC_EN(new) && NVME_CC_EN(old)) {
+        if (!(csts & (NVME_CSTS_READY | NVME_CSTS_FAILED))) {
+            NVME_GUEST_ERR(pci_nvme_ub_disable_before_ready,
+                           "CC.EN cleared before CSTS.RDY was set");
+        }
+
+        trace_pci_nvme_mmio_stopped();
+        nvme_ctrl_reset(n, NVME_RESET_CONTROLLER);
+
+        if (n->params.ready_delay_ms) {
+            stl_le_p(&n->bar.csts,
+                     ldl_le_p(&n->bar.csts) | NVME_CSTS_READY);
+            nvme_start_transition(n, NVME_TRANSITION_IDLE,
+                                  n->params.ready_delay_ms);
+        }
+    }
+}
+
 static void nvme_cmb_enable_regs(NvmeCtrl *n)
 {
     uint32_t cmbloc = ldl_le_p(&n->bar.cmbloc);
@@ -8271,7 +8589,6 @@ static void nvme_write_bar(NvmeCtrl *n, hwaddr offset, uint64_t data,
     uint64_t cap = ldq_le_p(&n->bar.cap);
     uint32_t cc = ldl_le_p(&n->bar.cc);
     uint32_t intms = ldl_le_p(&n->bar.intms);
-    uint32_t csts = ldl_le_p(&n->bar.csts);
     uint32_t pmrsts = ldl_le_p(&n->bar.pmrsts);
 
     if (unlikely(offset & (sizeof(uint32_t) - 1))) {
@@ -8320,34 +8637,7 @@ static void nvme_write_bar(NvmeCtrl *n, hwaddr offset, uint64_t data,
         stl_le_p(&n->bar.cc, data);
 
         trace_pci_nvme_mmio_cfg(data & 0xffffffff);
-
-        if (NVME_CC_SHN(data) && !(NVME_CC_SHN(cc))) {
-            trace_pci_nvme_mmio_shutdown_set();
-            nvme_ctrl_shutdown(n);
-            csts &= ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
-            csts |= NVME_CSTS_SHST_COMPLETE;
-        } else if (!NVME_CC_SHN(data) && NVME_CC_SHN(cc)) {
-            trace_pci_nvme_mmio_shutdown_cleared();
-            csts &= ~(CSTS_SHST_MASK << CSTS_SHST_SHIFT);
-        }
-
-        if (NVME_CC_EN(data) && !NVME_CC_EN(cc)) {
-            if (unlikely(nvme_start_ctrl(n))) {
-                trace_pci_nvme_err_startfail();
-                csts = NVME_CSTS_FAILED;
-            } else {
-                trace_pci_nvme_mmio_start_success();
-                csts = NVME_CSTS_READY;
-            }
-        } else if (!NVME_CC_EN(data) && NVME_CC_EN(cc)) {
-            trace_pci_nvme_mmio_stopped();
-            nvme_ctrl_reset(n, NVME_RESET_CONTROLLER);
-
-            break;
-        }
-
-        stl_le_p(&n->bar.csts, csts);
-
+        nvme_write_cc(n, cc, data);
         break;
     case NVME_REG_CSTS:
         if (data & (1 << 4)) {
@@ -8509,6 +8799,10 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
 
     trace_pci_nvme_mmio_read(addr, size);
 
+    if (n->fault.gone) {
+        return MAKE_64BIT_MASK(0, size * 8);
+    }
+
     if (unlikely(addr & (sizeof(uint32_t) - 1))) {
         NVME_GUEST_ERR(pci_nvme_ub_mmiord_misaligned32,
                        "MMIO read not 32-bit aligned,"
@@ -8551,22 +8845,24 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
 static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
 {
     PCIDevice *pci = PCI_DEVICE(n);
-    uint32_t qid;
+    uint32_t stride = 2 + n->params.dstrd;
+    uint32_t index = (addr - 0x1000) >> stride;
+    uint32_t qid = index >> 1;
 
-    if (unlikely(addr & ((1 << 2) - 1))) {
+    if (unlikely(addr & ((1 << stride) - 1))) {
         NVME_GUEST_ERR(pci_nvme_ub_db_wr_misaligned,
-                       "doorbell write not 32-bit aligned,"
+                       "doorbell write not aligned to the doorbell stride,"
                        " offset=0x%"PRIx64", ignoring", addr);
         return;
     }
 
-    if (((addr - 0x1000) >> 2) & 1) {
+    if (index & 1) {
         /* Completion queue doorbell write */
 
         uint16_t new_head = val & 0xffff;
+        uint32_t posted, consumed;
         NvmeCQueue *cq;
 
-        qid = (addr - (0x1000 + (1 << 2))) >> 3;
         if (unlikely(nvme_check_cqid(n, qid))) {
             NVME_GUEST_ERR(pci_nvme_ub_db_wr_invalid_cq,
                            "completion queue doorbell write"
@@ -8612,6 +8908,25 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
             return;
         }
 
+        posted = (cq->tail + cq->size - cq->head) % cq->size;
+        consumed = (new_head + cq->size - cq->head) % cq->size;
+        if (unlikely(!n->dbbuf_enabled &&
+                     (!consumed || consumed > posted))) {
+            NVME_GUEST_ERR(pci_nvme_ub_db_wr_cq_not_posted,
+                           "completion queue doorbell write"
+                           " consumes %"PRIu32" of %"PRIu32" entries,"
+                           " cqid=%"PRIu32", new_head=%"PRIu16", ignoring",
+                           consumed, posted, qid, new_head);
+
+            if (n->outstanding_aers) {
+                nvme_enqueue_event(n, NVME_AER_TYPE_ERROR,
+                                   NVME_AER_INFO_ERR_INVALID_DB_VALUE,
+                                   NVME_LOG_ERROR_INFO);
+            }
+
+            return;
+        }
+
         trace_pci_nvme_mmio_doorbell_cq(cq->cqid, new_head);
 
         /* scheduled deferred cqe posting if queue was previously full */
@@ -8635,9 +8950,9 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
         /* Submission queue doorbell write */
 
         uint16_t new_tail = val & 0xffff;
+        uint32_t room, added;
         NvmeSQueue *sq;
 
-        qid = (addr - 0x1000) >> 3;
         if (unlikely(nvme_check_sqid(n, qid))) {
             NVME_GUEST_ERR(pci_nvme_ub_db_wr_invalid_sq,
                            "submission queue doorbell write"
@@ -8660,6 +8975,24 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
                            " beyond queue size, sqid=%"PRIu32","
                            " new_tail=%"PRIu16", ignoring",
                            qid, new_tail);
+
+            if (n->outstanding_aers) {
+                nvme_enqueue_event(n, NVME_AER_TYPE_ERROR,
+                                   NVME_AER_INFO_ERR_INVALID_DB_VALUE,
+                                   NVME_LOG_ERROR_INFO);
+            }
+
+            return;
+        }
+
+        room = (sq->head + sq->size - sq->tail - 1) % sq->size;
+        added = (new_tail + sq->size - sq->tail) % sq->size;
+        if (unlikely(!n->dbbuf_enabled && (!added || added > room))) {
+            NVME_GUEST_ERR(pci_nvme_ub_db_wr_sq_no_room,
+                           "submission queue doorbell write"
+                           " adds %"PRIu32" entries where %"PRIu32" fit,"
+                           " sqid=%"PRIu32", new_tail=%"PRIu16", ignoring",
+                           added, room, qid, new_tail);
 
             if (n->outstanding_aers) {
                 nvme_enqueue_event(n, NVME_AER_TYPE_ERROR,
@@ -8700,6 +9033,10 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
     NvmeCtrl *n = (NvmeCtrl *)opaque;
 
     trace_pci_nvme_mmio_write(addr, data, size);
+
+    if (n->fault.gone) {
+        return;
+    }
 
     if (pci_is_vf(PCI_DEVICE(n)) && !nvme_sctrl(n)->scs &&
         addr != NVME_REG_CSTS) {
@@ -8806,6 +9143,22 @@ static bool nvme_check_params(NvmeCtrl *n, Error **errp)
 
     if (params->mqes < 1) {
         error_setg(errp, "mqes property cannot be less than 1");
+        return false;
+    }
+
+    if (params->dstrd > CAP_DSTRD_MASK) {
+        error_setg(errp, "dstrd must be between 0 and %d", CAP_DSTRD_MASK);
+        return false;
+    }
+
+    if (params->ready_delay_ms > CAP_TO_MASK * NVME_CAP_TO_UNIT_MS) {
+        error_setg(errp, "ready-delay-ms must be at most %d",
+                   CAP_TO_MASK * NVME_CAP_TO_UNIT_MS);
+        return false;
+    }
+
+    if (params->hmmin > params->hmpre) {
+        error_setg(errp, "hmb.min cannot be more than hmb.pre");
         return false;
     }
 
@@ -8936,8 +9289,10 @@ static void nvme_init_state(NvmeCtrl *n)
     n->sq = g_new0(NvmeSQueue *, n->num_queues);
     n->cq = g_new0(NvmeCQueue *, n->num_queues);
     n->temperature = NVME_TEMPERATURE;
-    n->features.temp_thresh_hi = NVME_TEMPERATURE_WARNING;
     n->starttime_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    n->transition_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                       nvme_finish_transition, n);
+    nvme_fault_init(n);
     n->aer_reqs = g_new0(NvmeRequest *, n->params.aerl + 1);
     QTAILQ_INIT(&n->aer_queue);
 
@@ -9044,13 +9399,15 @@ static bool nvme_init_pmr(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
     return true;
 }
 
-static uint64_t nvme_mbar_size(unsigned total_queues, unsigned total_irqs,
+static uint64_t nvme_mbar_size(unsigned total_queues, unsigned dstrd,
+                               unsigned total_irqs,
                                unsigned *msix_table_offset,
                                unsigned *msix_pba_offset)
 {
     uint64_t bar_size, msix_table_size;
 
-    bar_size = sizeof(NvmeBar) + 2 * total_queues * NVME_DB_SIZE;
+    bar_size = sizeof(NvmeBar) +
+               ((uint64_t)2 * total_queues * NVME_DB_SIZE << dstrd);
 
     if (total_irqs == 0) {
         goto out;
@@ -9083,6 +9440,7 @@ static bool nvme_init_sriov(NvmeCtrl *n, PCIDevice *pci_dev, uint16_t offset,
                          PCI_DEVICE_ID_INTEL_NVME : PCI_DEVICE_ID_REDHAT_NVME;
     NvmePriCtrlCap *cap = &n->pri_ctrl_cap;
     uint64_t bar_size = nvme_mbar_size(le16_to_cpu(cap->vqfrsm),
+                                      n->params.dstrd,
                                       le16_to_cpu(cap->vifrsm),
                                       NULL, NULL);
 
@@ -9169,7 +9527,8 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
     }
 
     if (n->params.msix_exclusive_bar && !pci_is_vf(pci_dev)) {
-        bar_size = nvme_mbar_size(n->num_queues, 0, NULL, NULL);
+        bar_size = nvme_mbar_size(n->num_queues, n->params.dstrd, 0, NULL,
+                                  NULL);
         memory_region_init_io(&n->iomem, OBJECT(n), &nvme_mmio_ops, n, "nvme",
                               bar_size);
         pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
@@ -9181,7 +9540,7 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
         /* add one to max_ioqpairs to account for the admin queue pair */
         if (!pci_is_vf(pci_dev)) {
             nr_vectors = n->params.msix_qsize;
-            bar_size = nvme_mbar_size(n->num_queues,
+            bar_size = nvme_mbar_size(n->num_queues, n->params.dstrd,
                                       nr_vectors, &msix_table_offset,
                                       &msix_pba_offset);
         } else {
@@ -9189,7 +9548,8 @@ static bool nvme_init_pci(NvmeCtrl *n, PCIDevice *pci_dev, Error **errp)
             NvmePriCtrlCap *cap = &pn->pri_ctrl_cap;
 
             nr_vectors = le16_to_cpu(cap->vifrsm);
-            bar_size = nvme_mbar_size(le16_to_cpu(cap->vqfrsm), nr_vectors,
+            bar_size = nvme_mbar_size(le16_to_cpu(cap->vqfrsm),
+                                      n->params.dstrd, nr_vectors,
                                       &msix_table_offset, &msix_pba_offset);
         }
 
@@ -9395,17 +9755,28 @@ static void nvme_init_ctrl(NvmeCtrl *n, PCIDevice *pci_dev)
     id->psd[0].enlat = cpu_to_le32(0x10);
     id->psd[0].exlat = cpu_to_le32(0x4);
 
+    id->hmpre = cpu_to_le32(n->params.hmpre);
+    id->hmmin = cpu_to_le32(n->params.hmmin);
+    id->hmminds = cpu_to_le32(n->params.hmminds);
+    id->hmmaxd = cpu_to_le16(n->params.hmmaxd);
+
+    nvme_resemble(n);
+    nvme_reset_features(n);
+
     NVME_CAP_SET_MQES(cap, n->params.mqes);
     NVME_CAP_SET_CQR(cap, 1);
-    NVME_CAP_SET_TO(cap, 0xf);
+    NVME_CAP_SET_TO(cap, MAX(NVME_CAP_TO_DEFAULT,
+                             DIV_ROUND_UP(n->params.ready_delay_ms,
+                                          NVME_CAP_TO_UNIT_MS)));
+    NVME_CAP_SET_DSTRD(cap, n->params.dstrd);
     NVME_CAP_SET_CSS(cap, NVME_CAP_CSS_NCSS);
     NVME_CAP_SET_CSS(cap, NVME_CAP_CSS_IOCSS);
     NVME_CAP_SET_MPSMAX(cap, 4);
     NVME_CAP_SET_CMBS(cap, n->params.cmb_size_mb ? 1 : 0);
     NVME_CAP_SET_PMRS(cap, n->pmr.dev ? 1 : 0);
-    stq_le_p(&n->bar.cap, cap);
+    stq_le_p(&n->bar.cap, nvme_resemble_cap(n, cap));
 
-    stl_le_p(&n->bar.vs, NVME_SPEC_VER);
+    n->bar.vs = id->ver;
     n->bar.intmc = n->bar.intms = 0;
 
     if (pci_is_vf(pci_dev) && !sctrl->scs) {
@@ -9584,6 +9955,18 @@ static bool nvme_set_migration_blockers(NvmeCtrl *n, PCIDevice *pci_dev,
         cap &= ~((uint64_t)CAP_PMRS_MASK << CAP_PMRS_SHIFT);
     }
 
+    if (n->params.ready_delay_ms || n->params.shutdown_delay_ms) {
+        g_ptr_array_add(blocker_features, (void *) "delayed readiness");
+    }
+
+    if (n->id_ctrl.hmpre) {
+        g_ptr_array_add(blocker_features, (void *) "Host Memory Buffer");
+    }
+
+    if (n->resembled) {
+        g_ptr_array_add(blocker_features, (void *) "a resembled controller");
+    }
+
     unsupported_cap = cap & ~NVME_MIGRATION_SUPPORTED_CAP_BITS;
     if (unsupported_cap) {
         g_ptr_array_add(blocker_features, (void *) "unknown capability");
@@ -9650,6 +10033,10 @@ void nvme_attach_ns(NvmeCtrl *n, NvmeNamespace *ns)
     uint32_t nsid = ns->params.nsid;
     assert(nsid && nsid <= NVME_MAX_NAMESPACES);
 
+    if (nsid > le32_to_cpu(n->id_ctrl.nn)) {
+        n->id_ctrl.nn = cpu_to_le32(nsid);
+    }
+
     n->namespaces[nsid] = ns;
     ns->attached++;
 }
@@ -9683,7 +10070,7 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
         object_ref(OBJECT(pn->subsys));
     }
 
-    if (!nvme_check_params(n, errp)) {
+    if (!nvme_resemble_load(n, errp) || !nvme_check_params(n, errp)) {
         return;
     }
 
@@ -9742,6 +10129,10 @@ static void nvme_exit(PCIDevice *pci_dev)
     if (!pci_is_vf(pci_dev) && n->params.sriov_max_vfs) {
         g_free(n->sec_ctrl_list);
     }
+
+    nvme_fault_exit(n);
+    nvme_hmb_free(n);
+    timer_free(n->transition_timer);
 
     g_free(n->cq);
     g_free(n->sq);
@@ -9819,6 +10210,16 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("atomic.awun", NvmeCtrl, params.atomic_awun, 0),
     DEFINE_PROP_UINT16("atomic.awupf", NvmeCtrl, params.atomic_awupf, 0),
     DEFINE_PROP_BOOL("ocp", NvmeCtrl, params.ocp, false),
+    DEFINE_PROP_STRING("identify-ctrl", NvmeCtrl, params.identify_ctrl),
+    DEFINE_PROP_UINT64("cap", NvmeCtrl, params.cap, 0),
+    DEFINE_PROP_UINT8("dstrd", NvmeCtrl, params.dstrd, 0),
+    DEFINE_PROP_UINT32("ready-delay-ms", NvmeCtrl, params.ready_delay_ms, 0),
+    DEFINE_PROP_UINT32("shutdown-delay-ms", NvmeCtrl,
+                       params.shutdown_delay_ms, 0),
+    DEFINE_PROP_UINT32("hmb.pre", NvmeCtrl, params.hmpre, 0),
+    DEFINE_PROP_UINT32("hmb.min", NvmeCtrl, params.hmmin, 0),
+    DEFINE_PROP_UINT32("hmb.minds", NvmeCtrl, params.hmminds, 0),
+    DEFINE_PROP_UINT16("hmb.maxd", NvmeCtrl, params.hmmaxd, 0),
 };
 
 static void nvme_get_smart_warning(Object *obj, Visitor *v, const char *name,
@@ -9889,6 +10290,10 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
 {
     uint16_t old_num_vfs = pcie_sriov_num_vfs(dev);
 
+    if (NVME(dev)->fault.gone) {
+        return;
+    }
+
     /* DOE is only initialised if SPDM over DOE is used */
     if (pcie_find_capability(dev, PCI_EXT_CAP_ID_DOE) &&
         dev->spdm_trans == SPDM_TRANSPORT_TYPE_DOE) {
@@ -9902,6 +10307,10 @@ static void nvme_pci_write_config(PCIDevice *dev, uint32_t address,
 static uint32_t nvme_pci_read_config(PCIDevice *dev, uint32_t address, int len)
 {
     uint32_t val;
+
+    if (NVME(dev)->fault.gone) {
+        return MAKE_64BIT_MASK(0, len * 8);
+    }
 
     if (dev->spdm_port && pcie_find_capability(dev, PCI_EXT_CAP_ID_DOE) &&
         (dev->spdm_trans == SPDM_TRANSPORT_TYPE_DOE)) {
@@ -10617,6 +11026,15 @@ static void nvme_instance_init(Object *obj)
                         &uint8_type_info,
                         nvme_get_smart_warning,
                         nvme_set_smart_warning, NULL, NULL);
+    nvme_fault_add_property(obj);
+}
+
+static void nvme_instance_finalize(Object *obj)
+{
+    NvmeCtrl *n = NVME(obj);
+
+    nvme_fault_finalize(n);
+    g_free(n->resembled);
 }
 
 static const TypeInfo nvme_info = {
@@ -10624,6 +11042,7 @@ static const TypeInfo nvme_info = {
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(NvmeCtrl),
     .instance_init = nvme_instance_init,
+    .instance_finalize = nvme_instance_finalize,
     .class_init    = nvme_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_PCIE_DEVICE },

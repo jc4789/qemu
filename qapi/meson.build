@@ -62,6 +62,7 @@ if have_system
     'acpi-hest',
     'audio',
     'cryptodev',
+    'nvme',
     'qdev',
     'pci',
     'rocker',

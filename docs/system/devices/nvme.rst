@@ -8,6 +8,7 @@ QEMU provides NVMe emulation through the ``nvme``, ``nvme-ns`` and
 See the following sections for specific information on
 
   * `Adding NVMe Devices`_, `additional namespaces`_ and `NVM subsystems`_.
+  * `Resembling a Real Controller`_ and its `Faults`_.
   * Configuration of `Optional Features`_ such as `Controller Memory Buffer`_,
     `Simple Copy`_, `Zoned Namespaces`_, `metadata`_ and `End-to-End Data
     Protection`_,
@@ -69,6 +70,70 @@ parameters.
   Override the default reported firmware version, which can be used when
   needing to more closely impersonate a particular device type. The version
   can be a maximum of 8 characters in length.
+
+Resembling a Real Controller
+----------------------------
+
+A driver takes the paths that the controller declares. To run the paths that a
+real controller leads to, the ``nvme`` device can declare what that controller
+declares:
+
+``identify-ctrl=FILE``
+  The Identify Controller data structure (CNS 01h, 4096 bytes) of the real
+  controller. The device takes over the version, the limits (such as MDTS,
+  AERL, MAXCMD and NN), the power states, and of the optional commands,
+  features and log pages those that it implements itself. It refuses what the
+  real controller does not declare. The model name and firmware version are
+  taken over unless ``model`` and ``firmware-version`` are given; the serial
+  number and the NQN of the subsystem never are. This overrides ``mdts`` and
+  ``aerl``.
+
+``cap=UINT64``
+  The value of the CAP register of the real controller. The device takes over
+  the queue size, the doorbell stride, the timeout, the command sets and the
+  page sizes. This overrides ``mqes`` and ``dstrd``.
+
+``dstrd=UINT8`` (default: ``0``)
+  The doorbell stride (CAP.DSTRD).
+
+``ready-delay-ms=UINT32`` (default: ``0``)
+  How long the controller takes to set or clear CSTS.RDY after a change of
+  CC.EN.
+
+``shutdown-delay-ms=UINT32`` (default: ``0``)
+  How long the controller takes to complete a shutdown.
+
+``hmb.pre=UINT32``, ``hmb.min=UINT32`` (default: ``0``)
+  The preferred and the minimum size of the Host Memory Buffer, in units of
+  4 KiB (HMPRE and HMMIN). With ``hmb.pre``, the controller supports the
+  feature. It keeps a stamp in every page of the buffer and reports a fatal
+  status when a stamp has changed: the host must not write to the buffer until
+  it has taken it back.
+
+``hmb.minds=UINT32``, ``hmb.maxd=UINT16`` (default: ``0``)
+  The minimum size of a descriptor, in units of 4 KiB, and the maximum number
+  of descriptors of the Host Memory Buffer (HMMINDS and HMMAXD).
+
+The number of queues and of interrupt vectors are not part of these; see
+``max_ioqpairs`` and ``msix_qsize``.
+
+Faults
+------
+
+The ``faults`` property of the ``nvme`` device makes the controller fail. It
+can be set at any time and holds a list of faults, each with the commands that
+it befalls. The first fault that applies to a command takes effect. For
+example, to withhold the completion of one read for 40 seconds, and to fail
+all reads of the logical blocks 4096 to 4103 with an Unrecovered Read Error:
+
+.. code-block:: console
+
+    (qemu) qom-set -j /machine/peripheral/nvme0 faults [{"kind":"delay","opcode":2,"count":1,"us":40000000},{"kind":"fail","opcode":2,"first-lba":4096,"last-lba":4103,"status":641}]
+
+``qom-get /machine/peripheral/nvme0 faults`` shows how often each fault has
+occurred. An empty list ends all faults. The kinds of faults and the conditions
+are described with the type ``NvmeFault`` in the
+:doc:`QMP reference manual </interop/qemu-qmp-ref>`.
 
 Additional Namespaces
 ---------------------

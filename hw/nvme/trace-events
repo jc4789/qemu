@@ -227,3 +227,14 @@ pci_nvme_ub_db_wr_invalid_sq(uint32_t qid) "submission queue doorbell write for 
 pci_nvme_ub_db_wr_invalid_sqtail(uint32_t qid, uint16_t new_tail) "submission queue doorbell write value beyond queue size, sqid=%"PRIu32", new_head=%"PRIu16", ignoring"
 pci_nvme_ub_unknown_css_value(void) "unknown value in cc.css field"
 pci_nvme_ub_too_many_mappings(void) "too many prp/sgl mappings"
+
+# faults (fault.c) and the Host Memory Buffer (hmb.c)
+pci_nvme_fault(const char *kind, uint16_t sqid, uint16_t cid, uint8_t opcode) "%s sqid %"PRIu16" cid %"PRIu16" opcode 0x%"PRIx8""
+pci_nvme_hmb_set(uint32_t dw11, uint32_t pages, uint64_t list, uint32_t entries) "dw11 0x%"PRIx32" pages %"PRIu32" list 0x%"PRIx64" entries %"PRIu32""
+
+# undefined behavior of the host
+pci_nvme_ub_cid_conflict(uint16_t sqid, uint16_t cid) "command identifier in use, sqid=%"PRIu16", cid=%"PRIu16""
+pci_nvme_ub_enable_while_ready(void) "CC.EN set before CSTS.RDY was cleared"
+pci_nvme_ub_disable_before_ready(void) "CC.EN cleared before CSTS.RDY was set"
+pci_nvme_ub_db_wr_cq_not_posted(uint32_t consumed, uint32_t posted, uint32_t cqid, uint16_t new_head) "completion queue doorbell write consumes %"PRIu32" of %"PRIu32" entries, cqid=%"PRIu32", new_head=%"PRIu16", ignoring"
+pci_nvme_ub_db_wr_sq_no_room(uint32_t added, uint32_t room, uint32_t sqid, uint16_t new_tail) "submission queue doorbell write adds %"PRIu32" entries where %"PRIu32" fit, sqid=%"PRIu32", new_tail=%"PRIu16", ignoring"

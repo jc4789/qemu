@@ -19,6 +19,7 @@
 #define HW_NVME_NVME_H
 
 #include "qemu/uuid.h"
+#include "qapi/qapi-types-nvme.h"
 #include "hw/pci/pci_device.h"
 #include "hw/block/block.h"
 
@@ -450,6 +451,14 @@ typedef struct NvmeRequest {
     BlockAcctCookie         acct;
     NvmeSg                  sg;
     bool                    atomic_write;
+    bool                    owns_cid;   /* it is marked in sq->cids */
+    struct {
+        uint64_t            hold_ns;    /* withhold the completion so long */
+        int64_t             release_at;
+        bool                held;       /* on the list fault.held */
+        bool                no_irq;     /* complete without an interrupt */
+        QTAILQ_ENTRY(NvmeRequest) entry;
+    } fault;
     QTAILQ_ENTRY(NvmeRequest)entry;
     /*
      * If you add a new field here, please make sure to update
@@ -524,6 +533,7 @@ typedef struct NvmeSQueue {
     EventNotifier notifier;
     bool        ioeventfd_enabled;
     NvmeRequest *io_req;
+    unsigned long *cids;    /* command identifiers in use */
     QTAILQ_HEAD(, NvmeRequest) req_list;
     QTAILQ_HEAD(, NvmeRequest) out_req_list;
     QTAILQ_ENTRY(NvmeSQueue) entry;
@@ -586,7 +596,37 @@ typedef struct NvmeParams {
     uint16_t atomic_awun;
     uint16_t atomic_awupf;
     bool     atomic_dn;
+
+    char     *identify_ctrl;
+    uint64_t cap;
+    uint8_t  dstrd;
+    uint32_t ready_delay_ms;
+    uint32_t shutdown_delay_ms;
+    uint32_t hmpre;
+    uint32_t hmmin;
+    uint32_t hmminds;
+    uint16_t hmmaxd;
 } NvmeParams;
+
+/* A change of CSTS that the controller has yet to make */
+typedef enum NvmeTransition {
+    NVME_TRANSITION_NONE,
+    NVME_TRANSITION_READY,      /* CC.EN was set: start, then CSTS.RDY */
+    NVME_TRANSITION_IDLE,       /* CC.EN was cleared: clear CSTS.RDY */
+    NVME_TRANSITION_SHUT_DOWN,  /* CC.SHN was set: CSTS.SHST complete */
+} NvmeTransition;
+
+/* The Host Memory Buffer that the host has lent (hmb.c) */
+typedef struct NvmeHmb {
+    bool     enabled;
+    uint32_t pages;             /* HSIZE, in units of CC.MPS */
+    uint64_t list;              /* HMDLLA and HMDLUA */
+    uint32_t entries;           /* HMDLEC */
+    hwaddr   *page;             /* the address of each page */
+    uint64_t *stamp;            /* what the controller last wrote there */
+    uint32_t next;
+    uint64_t writes;
+} NvmeHmb;
 
 typedef struct NvmeCtrl {
     PCIDevice    parent_obj;
@@ -667,7 +707,30 @@ typedef struct NvmeCtrl {
 
         uint32_t                async_config;
         NvmeHostBehaviorSupport hbs;
+        uint32_t                power;
+        uint32_t                apst;
+        uint64_t                apst_table[NVME_MAX_POWER_STATES];
+        uint32_t                hctm;
+        uint32_t                nopsc;
     } features;
+
+    /* Identify Controller of the controller to resemble, or NULL */
+    NvmeIdCtrl      *resembled;
+
+    NvmeTransition  transition;
+    QEMUTimer       *transition_timer;
+
+    NvmeHmb         hmb;
+
+    struct {
+        NvmeFaultList *rules;
+        QTAILQ_HEAD(, NvmeRequest) held;    /* in the order of release_at */
+        QEMUTimer     *release_timer;
+        bool          stalled;
+        bool          gone;                 /* off the bus */
+        QEMUTimer     *return_timer;        /* ends stalled or gone */
+        Error         *migration_blocker;
+    } fault;
 
     NvmePriCtrlCap  pri_ctrl_cap;
     uint32_t nr_sec_ctrls;
@@ -765,6 +828,41 @@ void nvme_ns_atomic_configure_boundary(bool dn, uint16_t nabsn,
                                        uint16_t nabspf, NvmeAtomic *atomic);
 
 void nvme_ctrl_notify_ns_resize(NvmeCtrl *ctrl, NvmeNamespace *ns);
+
+void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req);
+void nvme_kick(NvmeCtrl *n);
+
+/* resemble.c */
+bool nvme_resemble_load(NvmeCtrl *n, Error **errp);
+void nvme_resemble(NvmeCtrl *n);
+uint64_t nvme_resemble_cap(const NvmeCtrl *n, uint64_t cap);
+bool nvme_cns_declared(const NvmeCtrl *n, uint8_t cns);
+bool nvme_feature_declared(const NvmeCtrl *n, uint8_t fid);
+bool nvme_log_declared(const NvmeCtrl *n, uint8_t lid);
+
+/* hmb.c */
+uint16_t nvme_hmb_set(NvmeCtrl *n, NvmeRequest *req);
+uint16_t nvme_hmb_get(NvmeCtrl *n, uint8_t data[NVME_IDENTIFY_DATA_SIZE],
+                      uint32_t *result);
+bool nvme_hmb_use(NvmeCtrl *n);
+void nvme_hmb_free(NvmeCtrl *n);
+
+/* fault.c */
+void nvme_fault_init(NvmeCtrl *n);
+void nvme_fault_exit(NvmeCtrl *n);
+void nvme_fault_finalize(NvmeCtrl *n);
+void nvme_fault_reset(NvmeCtrl *n);
+void nvme_fault_add_property(Object *obj);
+bool nvme_fault_fetch(NvmeRequest *req, uint16_t *status);
+bool nvme_fault_withhold(NvmeRequest *req);
+bool nvme_fault_abort(NvmeRequest *req);
+void nvme_fault_forget(NvmeRequest *req);
+
+static inline bool nvme_standing_still(const NvmeCtrl *n)
+{
+    return n->fault.stalled || n->fault.gone ||
+           (ldl_le_p(&n->bar.csts) & NVME_CSTS_FAILED);
+}
 
 extern const VMStateDescription nvme_vmstate_atomic;
 extern const VMStateDescription nvme_vmstate_ns;

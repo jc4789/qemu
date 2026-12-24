@@ -2793,6 +2793,8 @@ L: qemu-block@nongnu.org
 S: Supported
 F: hw/nvme/*
 F: include/block/nvme.h
+F: qapi/nvme.json
+F: tests/qtest/nvme-hardware-test.c
 F: tests/qtest/nvme-test.c
 F: tests/functional/x86_64/test_nvme_migration.py
 F: docs/system/devices/nvme.rst

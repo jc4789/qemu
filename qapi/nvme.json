@@ -1,0 +1,113 @@
+# -*- Mode: Python -*-
+# vim: filetype=python
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+##
+# ************
+# NVMe devices
+# ************
+##
+
+##
+# @NvmeFaultKind:
+#     What goes wrong in an emulated NVMe controller.
+#
+# @delay: the command is executed, but its completion is withheld for
+#     @us.  An Abort command ends the wait.
+#
+# @lose: the command is neither executed nor completed.  Aborting it
+#     has no effect.
+#
+# @fail: the command completes with @status without being executed.
+#
+# @no-irq: the command is executed and its completion is posted, but
+#     no interrupt is raised for it.
+#
+# @stall: the controller stands still for @us: it fetches no commands
+#     and posts no completions.  A controller reset ends the pause.
+#
+# @fatal: the command is lost and the controller reports a fatal
+#     status (CSTS.CFS).  It does nothing more until it is reset.
+#
+# @gone: the command is lost and the controller falls off the bus: all
+#     registers and the configuration space read as ones, and writes
+#     are ignored.  With @us, it comes back after that time in the
+#     state that follows a conventional reset.  Setting the faults
+#     again also brings it back.
+#
+# Since: 11.2
+##
+{ 'enum': 'NvmeFaultKind',
+  'data': [ 'delay', 'lose', 'fail', 'no-irq', 'stall', 'fatal', 'gone' ] }
+
+##
+# @NvmeFault:
+#     A fault of an emulated NVMe controller, and the commands that it
+#     befalls.
+#
+# @kind: what goes wrong
+#
+# @queue: only commands of the submission queue with this identifier;
+#     queue 0 is the admin queue.  Without it, the commands of all I/O
+#     queues.
+#
+# @opcode: only commands with this opcode
+#
+# @nsid: only commands for this namespace
+#
+# @first-lba: only commands that read, write, compare, zero or verify
+#     a range with this or a later logical block
+#
+# @last-lba: only commands that read, write, compare, zero or verify a
+#     range with this or an earlier logical block
+#
+# @skip: the number of these commands to spare at first (default: 0)
+#
+# @every: of the commands that follow, only the first in each group of
+#     this many (default: 1)
+#
+# @count: the number of times that the fault occurs (default: no
+#     limit)
+#
+# @us: how long the fault lasts, in microseconds
+#
+# @status: the Status Field to complete the command with, without the
+#     Phase Tag: the Status Code in bits 7:0, the Status Code Type in
+#     bits 10:8, the Command Retry Delay in bits 12:11, More in bit
+#     13, and Do Not Retry in bit 14
+#
+# @seen: the number of commands that were candidates so far (ignored
+#     when setting the faults)
+#
+# @hits: the number of times that the fault has occurred so far
+#     (ignored when setting the faults)
+#
+# Since: 11.2
+##
+{ 'struct': 'NvmeFault',
+  'data': { 'kind': 'NvmeFaultKind',
+            '*queue': 'uint16',
+            '*opcode': 'uint8',
+            '*nsid': 'uint32',
+            '*first-lba': 'uint64',
+            '*last-lba': 'uint64',
+            '*skip': 'uint64',
+            '*every': 'uint64',
+            '*count': 'uint64',
+            '*us': 'uint64',
+            '*status': 'uint16',
+            '*seen': 'uint64',
+            '*hits': 'uint64' } }
+
+##
+# @NvmeFaultsWrapper:
+#     List wrapper of `NvmeFault`.
+#
+# @faults: the faults of a controller.  The first one that applies to
+#     a command takes effect.
+#
+# Since: 11.2
+##
+{ 'struct': 'NvmeFaultsWrapper',
+  'data': { 'faults': [ 'NvmeFault' ] } }

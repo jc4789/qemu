@@ -144,6 +144,9 @@
 
 #define USB_DEVICE_SELF_POWERED         0
 #define USB_DEVICE_REMOTE_WAKEUP        1
+#define USB_ENDPOINT_HALT               0
+#define USB_DEVICE_U1_ENABLE            48
+#define USB_DEVICE_U2_ENABLE            49
 
 #define USB_DT_DEVICE                   0x01
 #define USB_DT_CONFIG                   0x02
@@ -249,6 +252,7 @@ struct USBDevice {
     uint8_t setup_buf[8];
     uint8_t data_buf[4096];
     int32_t remote_wakeup;
+    uint8_t link_states;        /* bit 1: U1 is enabled, bit 2: U2 is enabled */
     int32_t setup_state;
     int32_t setup_len;
     int32_t setup_index;

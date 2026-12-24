@@ -89,6 +89,7 @@ void usb_device_reset(USBDevice *dev)
     }
     usb_device_handle_reset(dev);
     dev->remote_wakeup = 0;
+    dev->link_states = 0;
     dev->addr = 0;
     dev->state = USB_STATE_DEFAULT;
 }

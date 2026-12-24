@@ -142,6 +142,7 @@ typedef struct XHCIRing {
 typedef struct XHCIPort {
     XHCIState *xhci;
     uint32_t portsc;
+    uint32_t portpmsc;
     uint32_t portnr;
     USBPort  *uport;
     uint32_t speedmask;

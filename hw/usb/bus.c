@@ -68,6 +68,24 @@ static int usb_device_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool usb_device_link_states_needed(void *opaque)
+{
+    USBDevice *dev = opaque;
+
+    return dev->link_states;
+}
+
+static const VMStateDescription vmstate_usb_device_link_states = {
+    .name = "USBDevice/link-states",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = usb_device_link_states_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(link_states, USBDevice),
+        VMSTATE_END_OF_LIST(),
+    }
+};
+
 const VMStateDescription vmstate_usb_device = {
     .name = "USBDevice",
     .version_id = 1,
@@ -82,6 +100,10 @@ const VMStateDescription vmstate_usb_device = {
         VMSTATE_INT32(setup_index, USBDevice),
         VMSTATE_UINT8_ARRAY(setup_buf, USBDevice, 8),
         VMSTATE_END_OF_LIST(),
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_usb_device_link_states,
+        NULL
     }
 };
 

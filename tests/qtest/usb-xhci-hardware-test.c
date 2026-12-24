@@ -52,9 +52,11 @@
 enum { SETUP = 2, DATA = 3, STATUS = 4, NOOP = 8, ENABLE_SLOT = 9,
        ADDRESS_DEVICE = 11,
        CONFIGURE_ENDPOINT = 12, RESET_ENDPOINT = 14, STOP_ENDPOINT = 15,
-       NOOP_COMMAND = 23, TRANSFER_EVENT = 32, COMMAND_EVENT = 33 };
+       SET_TR_DEQUEUE = 16, NOOP_COMMAND = 23,
+       TRANSFER_EVENT = 32, COMMAND_EVENT = 33 };
 
-enum { SUCCESS = 1, TRANSACTION_ERROR = 4, PARAMETER_ERROR = 17,
+enum { SUCCESS = 1, TRANSACTION_ERROR = 4, STALL_ERROR = 6,
+       PARAMETER_ERROR = 17,
        RING_STOPPED = 24, COMMAND_ABORTED = 25, STOPPED = 26 };
 
 typedef struct Event {
@@ -284,6 +286,44 @@ static void read_descriptor(Xhci *x)
     set_reg(x, x->doorbell + 4 * x->slot, 1);
 }
 
+/* A control transfer to the current slot, with data to the host */
+static unsigned int control_in(Xhci *x, uint8_t type, uint8_t request,
+                               uint16_t value, uint16_t index, uint16_t length)
+{
+    uint64_t setup = type | request << 8 | (uint32_t)value << 16 |
+                     (uint64_t)index << 32 | (uint64_t)length << 48;
+
+    put_transfer(x, setup, 8, TRB(SETUP) | TRB_IDT | 3 << 16);
+    put_transfer(x, x->buffer, length, TRB(DATA) | 1 << 16);
+    put_transfer(x, 0, 0, TRB(STATUS) | TRB_IOC);
+    set_reg(x, x->doorbell + 4 * x->slot, 1);
+    return wait_event(x, TRANSFER_EVENT).code;
+}
+
+/* A control transfer without data */
+static unsigned int control(Xhci *x, uint8_t type, uint8_t request,
+                            uint16_t value, uint16_t index)
+{
+    uint64_t setup = type | request << 8 | (uint32_t)value << 16 |
+                     (uint64_t)index << 32;
+
+    put_transfer(x, setup, 8, TRB(SETUP) | TRB_IDT);
+    put_transfer(x, 0, 0, TRB(STATUS) | 1 << 16 | TRB_IOC);
+    set_reg(x, x->doorbell + 4 * x->slot, 1);
+    return wait_event(x, TRANSFER_EVENT).code;
+}
+
+/* Go on behind the control transfer that the device has stalled */
+static void skip_transfers(Xhci *x)
+{
+    uint64_t next = x->control + 16 * x->transfer;
+
+    g_assert_cmpuint(command(x, 0, TRB(RESET_ENDPOINT) | 1 << 16), ==,
+                     SUCCESS);
+    g_assert_cmpuint(command(x, next | 1, TRB(SET_TR_DEQUEUE) | 1 << 16), ==,
+                     SUCCESS);
+}
+
 static void set_faults(Xhci *x, const char *faults)
 {
     QDict *rsp = qtest_qmp(x->qts,
@@ -445,6 +485,115 @@ static void test_contexts(const void *options)
     xhci_stop(x);
 }
 
+/* Address the hub on the root port and set its configuration */
+static void start_hub(Xhci *x, unsigned int speed, unsigned int packet)
+{
+    run(x);
+    find_device(x, speed);
+    qtest_writel(x->qts, input(x, 2) + 4, packet << 16 | 4 << 3 | 3 << 1);
+    g_assert_cmpuint(command(x, x->input, TRB(ADDRESS_DEVICE)), ==, SUCCESS);
+    g_assert_cmpuint(control(x, 0x00, 9, 1, 0), ==, SUCCESS);
+}
+
+static uint32_t port_status(Xhci *x, unsigned int port)
+{
+    g_assert_cmpuint(control_in(x, 0xa3, 0, 0, port, 4), ==, SUCCESS);
+    return qtest_readl(x->qts, x->buffer);
+}
+
+/* A hub of USB 2, and a full speed keyboard behind its translator */
+static void test_hub_usb2(void)
+{
+    Xhci *x = xhci_start("strict=on",
+                         "-device usb-hub,bus=xhci.0,port=1,usb_version=2,"
+                         "multi-tt=on "
+                         "-device usb-kbd,bus=xhci.0,port=1.3,usb_version=1");
+    unsigned int hub, keyboard;
+
+    start_hub(x, 3, 64);
+    hub = x->slot;
+
+    g_assert_cmpuint(control_in(x, 0x80, 6, 0x100, 0, 18), ==, SUCCESS);
+    g_assert_cmphex(qtest_readw(x->qts, x->buffer + 2), ==, 0x0200);
+    g_assert_cmphex(qtest_readb(x->qts, x->buffer + 4), ==, 9);
+    g_assert_cmphex(qtest_readb(x->qts, x->buffer + 6), ==, 2);
+    g_assert_cmpuint(control_in(x, 0xa0, 6, 0x2900, 0, 9), ==, SUCCESS);
+    g_assert_cmphex(qtest_readb(x->qts, x->buffer + 1), ==, 0x29);
+
+    /* Connected, powered; after a reset also enabled, but not high speed */
+    g_assert_cmphex(port_status(x, 3), ==, 0x00010101);
+    g_assert_cmpuint(control(x, 0x23, 1, 16, 3), ==, SUCCESS);
+    g_assert_cmpuint(control(x, 0x23, 3, 4, 3), ==, SUCCESS);
+    g_assert_cmphex(port_status(x, 3), ==, 0x00100103);
+
+    /* The keyboard needs the translator, which needs the hub's context */
+    g_assert_cmpuint(command(x, 0, TRB(ENABLE_SLOT)), ==, SUCCESS);
+    qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, page(x));
+    qtest_writel(x->qts, input(x, 1), 1 << 27 | 1 << 20 | 3);
+    qtest_writel(x->qts, input(x, 2) + 4, 8 << 16 | 4 << 3 | 3 << 1);
+    g_assert_cmpuint(command(x, x->input, TRB(ADDRESS_DEVICE)), ==,
+                     PARAMETER_ERROR);
+    qtest_writel(x->qts, input(x, 1) + 8, 3 << 8 | hub);
+    g_assert_cmpuint(command(x, x->input, TRB(ADDRESS_DEVICE)), ==,
+                     PARAMETER_ERROR);
+
+    /* Hub, eight ports, one translator */
+    keyboard = x->slot;
+    x->slot = hub;
+    qtest_writel(x->qts, x->input + 4, 1);
+    qtest_writel(x->qts, input(x, 1), 1 << 27 | 1 << 26 | 3 << 20);
+    qtest_writel(x->qts, input(x, 1) + 4, 8 << 24 | x->port << 16);
+    qtest_writel(x->qts, input(x, 1) + 8, 0);
+    g_assert_cmpuint(command(x, x->input, TRB(CONFIGURE_ENDPOINT)), ==,
+                     SUCCESS);
+
+    x->slot = keyboard;
+    qtest_writel(x->qts, x->input + 4, 3);
+    qtest_writel(x->qts, input(x, 1), 1 << 27 | 1 << 20 | 3);
+    qtest_writel(x->qts, input(x, 1) + 4, x->port << 16);
+    qtest_writel(x->qts, input(x, 1) + 8, 3 << 8 | hub);
+    g_assert_cmpuint(command(x, x->input, TRB(ADDRESS_DEVICE)), ==, SUCCESS);
+    xhci_stop(x);
+}
+
+static void test_hub_usb3(void)
+{
+    Xhci *x = xhci_start("strict=on",
+                         "-device usb-hub,bus=xhci.0,port=1,usb_version=3 "
+                         "-device usb-hub,bus=xhci.0,port=1.2,usb_version=3");
+
+    start_hub(x, 4, 512);
+    g_assert_cmpuint(control(x, 0x20, 12, 0, 0), ==, SUCCESS);
+    g_assert_cmpuint(control_in(x, 0xa0, 6, 0x2a00, 0, 12), ==, SUCCESS);
+    g_assert_cmphex(qtest_readl(x->qts, x->buffer) & 0xffffff, ==, 0x082a0c);
+
+    /* The hub lets its link use U1, and says so */
+    g_assert_cmpuint(control(x, 0x00, 3, 48, 0), ==, SUCCESS);
+    g_assert_cmpuint(control_in(x, 0x80, 0, 0, 0, 2), ==, SUCCESS);
+    g_assert_cmphex(qtest_readw(x->qts, x->buffer), ==, 0x0005);
+
+    /* Connected, enabled and powered without a reset; the link is in U0 */
+    g_assert_cmphex(port_status(x, 2), ==, 0x00010203);
+    /* This hub has no extended status */
+    g_assert_cmpuint(control_in(x, 0xa3, 0, 2, 2, 8), ==, STALL_ERROR);
+    skip_transfers(x);
+    /* Nothing is connected: the link looks for a receiver */
+    g_assert_cmphex(port_status(x, 1), ==, 5 << 5 | 0x0200);
+
+    /* U3 and back: only the way back is a change of the link */
+    g_assert_cmpuint(control(x, 0x23, 1, 16, 2), ==, SUCCESS);
+    g_assert_cmpuint(control(x, 0x23, 3, 5, 3 << 8 | 2), ==, SUCCESS);
+    g_assert_cmphex(port_status(x, 2), ==, 3 << 5 | 0x0203);
+    g_assert_cmpuint(control(x, 0x23, 3, 5, 2), ==, SUCCESS);
+    g_assert_cmphex(port_status(x, 2), ==, 0x00400203);
+    g_assert_cmpuint(control(x, 0x23, 1, 25, 2), ==, SUCCESS);
+
+    /* A warm reset */
+    g_assert_cmpuint(control(x, 0x23, 3, 28, 2), ==, SUCCESS);
+    g_assert_cmphex(port_status(x, 2), ==, 0x00300203);
+    xhci_stop(x);
+}
+
 /* A No Op TRB ends without a packet to the device, which would stall */
 static void test_noop(void)
 {
@@ -566,6 +715,8 @@ int main(int argc, char **argv)
     qtest_add_data_func("/xhci-hardware/contexts64", "strict=on,context64=on",
                         test_contexts);
     qtest_add_func("/xhci-hardware/no-op", test_noop);
+    qtest_add_func("/xhci-hardware/hub-usb2", test_hub_usb2);
+    qtest_add_func("/xhci-hardware/hub-usb3", test_hub_usb3);
     qtest_add_func("/xhci-hardware/fault-transfers", test_fault_transfers);
     qtest_add_func("/xhci-hardware/fault-controller", test_fault_controller);
 

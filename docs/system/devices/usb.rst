@@ -255,6 +255,24 @@ option or the ``device_add`` monitor command. Available devices are:
 
       |qemu_system| [...] -netdev user,id=net0 -device usb-net,netdev=net0
 
+``usb-hub[,usb_version=1|2|3][,multi-tt=on|off][,ports=N]``
+   Hub with up to 8 ports. A hub of USB 1.1 (the default) has ports for low and
+   full speed. With ``usb_version=2``, it is a high speed hub: low and full
+   speed devices are behind its transaction translator, or behind one for each
+   port with ``multi-tt=on``. With ``usb_version=3``, it is a SuperSpeed hub
+   whose ports only take SuperSpeed devices; a real USB 3 hub is a pair of one
+   with ``usb_version=2`` and one with ``usb_version=3``. ``port-power=on``
+   gives the hub switches for the power of the ports, and ``reset-delay-ms``
+   sets how long the reset of a port takes. For example, a keyboard behind the
+   transaction translator of a hub:
+
+   .. parsed-literal::
+
+      |qemu_system| [...]                                          \\
+       -device qemu-xhci,id=xhci                                   \\
+       -device usb-hub,bus=xhci.0,port=1,usb_version=2,multi-tt=on \\
+       -device usb-kbd,bus=xhci.0,port=1.1,usb_version=1
+
 ``usb-ccid``
    Smartcard reader device
 
@@ -277,7 +295,7 @@ some available USB bus if you didn't specify one explicitly.
 If you need to, you can also specify the physical port where
 the device will show up in the guest.  This can be done using the
 ``port`` property.  UHCI has two root ports (1,2).  EHCI has six root
-ports (1-6), and the emulated (1.1) USB hub has eight ports.
+ports (1-6), and the emulated USB hub has eight ports.
 
 Plugging a tablet into UHCI port 1 works like this::
 

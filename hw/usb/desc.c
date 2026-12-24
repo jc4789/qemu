@@ -705,6 +705,29 @@ int usb_desc_get_descriptor(USBDevice *dev, USBPacket *p,
     return ret;
 }
 
+/* U1_ENABLE and U2_ENABLE: a configured SuperSpeed device may use the state */
+static bool usb_desc_set_link_state(USBDevice *dev, int feature, bool enable)
+{
+    uint8_t state = feature == USB_DEVICE_U1_ENABLE ? 1 << 1 : 1 << 2;
+
+    if ((feature != USB_DEVICE_U1_ENABLE && feature != USB_DEVICE_U2_ENABLE) ||
+        dev->speed != USB_SPEED_SUPER || !dev->configuration) {
+        return false;
+    }
+
+    dev->link_states = enable ? dev->link_states | state :
+                                dev->link_states & ~state;
+    return true;
+}
+
+static bool usb_desc_has_endpoint(USBDevice *dev, int address)
+{
+    int pid = address & USB_DIR_IN ? USB_TOKEN_IN : USB_TOKEN_OUT;
+    int nr = address & 0xf;
+
+    return !nr || usb_ep_get_type(dev, pid, nr) != USB_ENDPOINT_XFER_INVALID;
+}
+
 int usb_desc_handle_control(USBDevice *dev, USBPacket *p,
         int request, int value, int index, int length, uint8_t *data)
 {
@@ -755,6 +778,7 @@ int usb_desc_handle_control(USBDevice *dev, USBPacket *p,
         if (dev->remote_wakeup) {
             data[0] |= 1 << USB_DEVICE_REMOTE_WAKEUP;
         }
+        data[0] |= dev->link_states << 1;
         data[1] = 0x00;
         p->actual_length = 2;
         ret = 0;
@@ -764,6 +788,8 @@ int usb_desc_handle_control(USBDevice *dev, USBPacket *p,
         if (value == USB_DEVICE_REMOTE_WAKEUP) {
             dev->remote_wakeup = 0;
             ret = 0;
+        } else if (usb_desc_set_link_state(dev, value, false)) {
+            ret = 0;
         }
         trace_usb_clear_device_feature(dev->addr, value, ret);
         break;
@@ -771,8 +797,17 @@ int usb_desc_handle_control(USBDevice *dev, USBPacket *p,
         if (value == USB_DEVICE_REMOTE_WAKEUP) {
             dev->remote_wakeup = 1;
             ret = 0;
+        } else if (usb_desc_set_link_state(dev, value, true)) {
+            ret = 0;
         }
         trace_usb_set_device_feature(dev->addr, value, ret);
+        break;
+
+    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
+        /* The core does not halt endpoints: there is nothing to clear */
+        if (value == USB_ENDPOINT_HALT && usb_desc_has_endpoint(dev, index)) {
+            ret = 0;
+        }
         break;
 
     case DeviceOutRequest | USB_REQ_SET_SEL:

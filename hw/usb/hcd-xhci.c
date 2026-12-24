@@ -3019,6 +3019,7 @@ static void xhci_reset_registers(XHCIState *xhci)
 
     for (i = 0; i < xhci->numports; i++) {
         timer_del(xhci->ports[i].reset_timer);
+        xhci->ports[i].portpmsc = 0;
         xhci_port_update(xhci->ports + i, 0);
     }
 
@@ -3102,6 +3103,8 @@ static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
         ret = port->portsc;
         break;
     case 0x04: /* PORTPMSC */
+        ret = port->portpmsc;
+        break;
     case 0x08: /* PORTLI */
         ret = 0;
         break;
@@ -3190,6 +3193,11 @@ static void xhci_port_write(void *ptr, hwaddr reg,
         }
         break;
     case 0x04: /* PORTPMSC */
+        if (port->speedmask & USB_SPEED_MASK_SUPER) {
+            port->portpmsc = val & 0x1ffff;
+            break;
+        }
+        /* fall through */
     case 0x0c: /* PORTHLPMC */
         qemu_log_mask(LOG_UNIMP,
                       "%s: write 0x%" PRIx64
@@ -3932,12 +3940,33 @@ static const VMStateDescription vmstate_xhci_ring = {
     }
 };
 
+static bool vmstate_xhci_port_portpmsc_needed(void *opaque)
+{
+    XHCIPort *port = opaque;
+
+    return port->portpmsc;
+}
+
+static const VMStateDescription vmstate_xhci_port_portpmsc = {
+    .name = "xhci-port/portpmsc",
+    .version_id = 1,
+    .needed = vmstate_xhci_port_portpmsc_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(portpmsc, XHCIPort),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_xhci_port = {
     .name = "xhci-port",
     .version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(portsc, XHCIPort),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xhci_port_portpmsc,
+        NULL
     }
 };
 

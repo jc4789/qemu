@@ -16,6 +16,9 @@
 # @delay: the command is executed, but its completion is withheld for
 #     @us.  An Abort command ends the wait.
 #
+# @defer: the command is executed only after @us, so that later
+#     commands overtake it.  An Abort command ends the wait.
+#
 # @lose: the command is neither executed nor completed.  Aborting it
 #     has no effect.
 #
@@ -39,7 +42,8 @@
 # Since: 11.2
 ##
 { 'enum': 'NvmeFaultKind',
-  'data': [ 'delay', 'lose', 'fail', 'no-irq', 'stall', 'fatal', 'gone' ] }
+  'data': [ 'delay', 'defer', 'lose', 'fail', 'no-irq', 'stall', 'fatal',
+            'gone' ] }
 
 ##
 # @NvmeFault:

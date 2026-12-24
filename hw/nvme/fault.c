@@ -90,6 +90,40 @@ static void nvme_fault_return_after(NvmeCtrl *n, uint64_t us)
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + us * SCALE_US);
 }
 
+static void nvme_fault_arm_release(NvmeCtrl *n)
+{
+    NvmeRequest *first = QTAILQ_FIRST(&n->fault.held);
+
+    if (first) {
+        timer_mod(n->fault.release_timer, first->fault.release_at);
+    } else {
+        timer_del(n->fault.release_timer);
+    }
+}
+
+/* The command stays on the list of the outstanding commands of its queue */
+static void nvme_fault_hold(NvmeRequest *req, uint64_t ns)
+{
+    NvmeCtrl *n = req->sq->ctrl;
+    NvmeRequest *before;
+
+    req->fault.release_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns;
+    req->fault.held = true;
+
+    QTAILQ_FOREACH_REVERSE(before, &n->fault.held, fault.entry) {
+        if (before->fault.release_at <= req->fault.release_at) {
+            break;
+        }
+    }
+    if (before) {
+        QTAILQ_INSERT_AFTER(&n->fault.held, before, req, fault.entry);
+    } else {
+        QTAILQ_INSERT_HEAD(&n->fault.held, req, fault.entry);
+    }
+
+    nvme_fault_arm_release(n);
+}
+
 /*
  * Returns false if the command is not to be executed. It then completes with
  * *status, or never if that is NVME_NO_COMPLETE.
@@ -113,6 +147,11 @@ bool nvme_fault_fetch(NvmeRequest *req, uint16_t *status)
         case NVME_FAULT_KIND_DELAY:
             req->fault.hold_ns = f->us * SCALE_US;
             return true;
+        case NVME_FAULT_KIND_DEFER:
+            req->fault.deferred = true;
+            nvme_fault_hold(req, f->us * SCALE_US);
+            *status = NVME_NO_COMPLETE;
+            return false;
         case NVME_FAULT_KIND_LOSE:
             *status = NVME_NO_COMPLETE;
             return false;
@@ -146,17 +185,6 @@ bool nvme_fault_fetch(NvmeRequest *req, uint16_t *status)
     return true;
 }
 
-static void nvme_fault_arm_release(NvmeCtrl *n)
-{
-    NvmeRequest *first = QTAILQ_FIRST(&n->fault.held);
-
-    if (first) {
-        timer_mod(n->fault.release_timer, first->fault.release_at);
-    } else {
-        timer_del(n->fault.release_timer);
-    }
-}
-
 static void nvme_fault_release(void *opaque)
 {
     NvmeCtrl *n = opaque;
@@ -166,43 +194,36 @@ static void nvme_fault_release(void *opaque)
     while ((req = QTAILQ_FIRST(&n->fault.held)) &&
            req->fault.release_at <= now) {
         nvme_fault_forget(req);
+        if (req->fault.deferred) {
+            req->fault.deferred = false;
+            if (nvme_standing_still(n) && !n->fault.stalled) {
+                /* The controller has failed in the meantime */
+                continue;
+            }
+            req->status = nvme_execute(n, req);
+            if (req->status == NVME_NO_COMPLETE) {
+                req->status = NVME_SUCCESS;
+                continue;
+            }
+        }
         nvme_enqueue_req_completion(n->cq[req->sq->cqid], req);
     }
 
     nvme_fault_arm_release(n);
 }
 
-/*
- * The command is done. Returns true if its completion is withheld for now; it
- * stays on the list of the outstanding commands of its queue.
- */
+/* The command is done. Returns true if its completion is withheld for now */
 bool nvme_fault_withhold(NvmeRequest *req)
 {
-    NvmeCtrl *n = req->sq->ctrl;
-    NvmeRequest *before;
+    uint64_t ns = req->fault.hold_ns;
 
-    if (!req->fault.hold_ns) {
+    if (!ns) {
         return false;
     }
 
-    req->fault.release_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                            req->fault.hold_ns;
     req->fault.hold_ns = 0;
-    req->fault.held = true;
     req->aiocb = NULL;
-
-    QTAILQ_FOREACH_REVERSE(before, &n->fault.held, fault.entry) {
-        if (before->fault.release_at <= req->fault.release_at) {
-            break;
-        }
-    }
-    if (before) {
-        QTAILQ_INSERT_AFTER(&n->fault.held, before, req, fault.entry);
-    } else {
-        QTAILQ_INSERT_HEAD(&n->fault.held, req, fault.entry);
-    }
-
-    nvme_fault_arm_release(n);
+    nvme_fault_hold(req, ns);
     return true;
 }
 
@@ -226,6 +247,7 @@ bool nvme_fault_abort(NvmeRequest *req)
 
     nvme_fault_forget(req);
     nvme_fault_arm_release(n);
+    req->fault.deferred = false;
     req->status = NVME_CMD_ABORT_REQ;
     nvme_enqueue_req_completion(n->cq[req->sq->cqid], req);
     return true;
@@ -247,6 +269,7 @@ static bool nvme_fault_is_sound(const NvmeFault *f, Error **errp)
 {
     const char *kind = NvmeFaultKind_str(f->kind);
     bool lasts = f->kind == NVME_FAULT_KIND_DELAY ||
+                 f->kind == NVME_FAULT_KIND_DEFER ||
                  f->kind == NVME_FAULT_KIND_STALL;
 
     if (lasts && !f->has_us) {

@@ -737,6 +737,7 @@ static void nvme_req_clear(NvmeRequest *req)
     req->status = NVME_SUCCESS;
     req->owns_cid = false;
     req->fault.hold_ns = 0;
+    req->fault.deferred = false;
     req->fault.no_irq = false;
 }
 
@@ -8117,6 +8118,11 @@ static NvmeAtomic *nvme_get_atomic(NvmeCtrl *n, NvmeCmd *cmd)
     return NULL;
 }
 
+uint16_t nvme_execute(NvmeCtrl *n, NvmeRequest *req)
+{
+    return req->sq->sqid ? nvme_io_cmd(n, req) : nvme_admin_cmd(n, req);
+}
+
 static void nvme_process_sq(void *opaque)
 {
     NvmeSQueue *sq = opaque;
@@ -8200,8 +8206,7 @@ static void nvme_process_sq(void *opaque)
             req->owns_cid = true;
 
             if (!n->fault.rules || nvme_fault_fetch(req, &status)) {
-                status = sq->sqid ? nvme_io_cmd(n, req) :
-                    nvme_admin_cmd(n, req);
+                status = nvme_execute(n, req);
             }
         }
 

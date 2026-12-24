@@ -456,6 +456,7 @@ typedef struct NvmeRequest {
         uint64_t            hold_ns;    /* withhold the completion so long */
         int64_t             release_at;
         bool                held;       /* on the list fault.held */
+        bool                deferred;   /* not executed yet */
         bool                no_irq;     /* complete without an interrupt */
         QTAILQ_ENTRY(NvmeRequest) entry;
     } fault;
@@ -857,6 +858,7 @@ bool nvme_fault_fetch(NvmeRequest *req, uint16_t *status);
 bool nvme_fault_withhold(NvmeRequest *req);
 bool nvme_fault_abort(NvmeRequest *req);
 void nvme_fault_forget(NvmeRequest *req);
+uint16_t nvme_execute(NvmeCtrl *n, NvmeRequest *req);
 
 static inline bool nvme_standing_still(const NvmeCtrl *n)
 {

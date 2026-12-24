@@ -80,14 +80,15 @@ static void enable(Nvme *n)
     set_reg(n, NVME_REG_CC, 1 | 6 << 16 | 4 << 20);
 }
 
-static Nvme *nvme_start(const char *options)
+#define ZEROES "null-co://,file.read-zeroes=on,file.size=64M"
+
+static Nvme *nvme_start_drive(const char *file, const char *options)
 {
     Nvme *n = g_new0(Nvme, 1);
 
-    n->qts = qtest_initf("-M q35 -drive id=d,if=none,file=null-co://,"
-                         "file.read-zeroes=on,file.size=64M,format=raw "
+    n->qts = qtest_initf("-M q35 -drive id=d,if=none,file=%s,format=raw "
                          "-device nvme,id=nvme0,serial=foo,drive=d,addr=%d%s%s",
-                         SLOT, *options ? "," : "", options);
+                         file, SLOT, *options ? "," : "", options);
     pc_alloc_init(&n->alloc, n->qts, 0);
     n->bus = qpci_new_pc(n->qts, &n->alloc);
     n->dev = qpci_device_find(n->bus, QPCI_DEVFN(SLOT, 0));
@@ -111,6 +112,11 @@ static void nvme_stop(Nvme *n)
 }
 
 /* Returns the command identifier */
+static Nvme *nvme_start(const char *options)
+{
+    return nvme_start_drive(ZEROES, options);
+}
+
 static uint16_t submit(Nvme *n, Queue *q, NvmeCmd *cmd)
 {
     if (!cmd->cid) {
@@ -237,13 +243,18 @@ static void reset(Nvme *n)
     create_io_queue(n);
 }
 
+static void start_io(Nvme *n)
+{
+    enable(n);
+    g_assert_cmphex(reg(n, NVME_REG_CSTS), ==, NVME_CSTS_READY);
+    create_io_queue(n);
+}
+
 static Nvme *nvme_start_io(const char *options)
 {
     Nvme *n = nvme_start(options);
 
-    enable(n);
-    g_assert_cmphex(reg(n, NVME_REG_CSTS), ==, NVME_CSTS_READY);
-    create_io_queue(n);
+    start_io(n);
     return n;
 }
 
@@ -488,6 +499,67 @@ static void test_fault_commands(void)
     nvme_stop(n);
 }
 
+/* A deferred write reaches the medium after the write that overtakes it */
+static void test_fault_order(void)
+{
+    g_autofree char *path = NULL;
+    int fd = g_file_open_tmp("nvme-order-XXXXXX", &path, NULL);
+    NvmeCmd first, second, read;
+    uint32_t result;
+    uint64_t other;
+    uint16_t cid;
+    NvmeCqe cqe;
+    Nvme *n;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, 1 * MiB), ==, 0);
+    close(fd);
+    n = nvme_start_drive(path, "");
+    start_io(n);
+    other = guest_alloc(&n->alloc, PAGE);
+
+    set_faults(n, "[ { 'kind': 'defer', 'count': 1, 'us': 1000 } ]");
+    first = read_block(n, 0);
+    first.opcode = NVME_CMD_WRITE;
+    qtest_memset(n->qts, n->page, 0x11, 512);
+    cid = submit(n, &n->io, &first);
+
+    second = read_block(n, 0);
+    second.opcode = NVME_CMD_WRITE;
+    second.dptr.prp1 = cpu_to_le64(other);
+    qtest_memset(n->qts, other, 0x22, 512);
+    g_assert_cmphex(run(n, &n->io, &second), ==, NVME_SUCCESS);
+
+    read = read_block(n, 0);
+    read.dptr.prp1 = cpu_to_le64(other);
+    qtest_memset(n->qts, other, 0, 512);
+    g_assert_cmphex(run(n, &n->io, &read), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(n->qts, other), ==, 0x22);
+
+    qtest_clock_step(n->qts, 1001 * SCALE_US);
+    g_assert_cmphex(complete(n, &n->io, &cqe), ==, NVME_SUCCESS);
+    g_assert_cmpuint(le16_to_cpu(cqe.cid), ==, cid);
+    read.cid = 0;
+    g_assert_cmphex(run(n, &n->io, &read), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(n->qts, other), ==, 0x11);
+
+    /* Aborted before it is executed, it leaves no trace */
+    set_faults(n, "[ { 'kind': 'defer', 'count': 1, 'us': 1000 } ]");
+    qtest_memset(n->qts, n->page, 0x33, 512);
+    first.cid = 0;
+    cid = submit(n, &n->io, &first);
+    g_usleep(20000);
+    g_assert_cmphex(abort_command(n, cid, &result), ==, NVME_SUCCESS);
+    g_assert_cmphex(complete(n, &n->io, &cqe), ==, NVME_CMD_ABORT_REQ);
+    qtest_clock_step(n->qts, 1001 * SCALE_US);
+    read.cid = 0;
+    g_assert_cmphex(run(n, &n->io, &read), ==, NVME_SUCCESS);
+    g_assert_cmphex(qtest_readb(n->qts, other), ==, 0x11);
+
+    nvme_stop(n);
+    unlink(path);
+}
+
 static void test_fault_controller(void)
 {
     Nvme *n = nvme_start_io("");
@@ -605,6 +677,7 @@ int main(int argc, char **argv)
     qtest_add_func("/nvme-hardware/doorbells", test_doorbells);
     qtest_add_func("/nvme-hardware/cid-conflict", test_cid_conflict);
     qtest_add_func("/nvme-hardware/fault-commands", test_fault_commands);
+    qtest_add_func("/nvme-hardware/fault-order", test_fault_order);
     qtest_add_func("/nvme-hardware/fault-controller", test_fault_controller);
     qtest_add_func("/nvme-hardware/host-memory-buffer",
                    test_host_memory_buffer);

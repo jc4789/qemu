@@ -22,6 +22,7 @@
 #ifndef HW_USB_HCD_XHCI_H
 #define HW_USB_HCD_XHCI_H
 #include "qom/object.h"
+#include "qapi/qapi-types-xhci.h"
 
 #include "hw/usb/usb.h"
 #include "hw/usb/xhci.h"
@@ -34,6 +35,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(XHCIState, XHCI)
 
 typedef struct XHCIStreamContext XHCIStreamContext;
 typedef struct XHCIEPContext XHCIEPContext;
+
+#define XHCI_GUEST_ERR(fmt, ...) \
+    qemu_log_mask(LOG_GUEST_ERROR, "xhci: " fmt "\n", ## __VA_ARGS__)
+
+#define TRB_SIZE 16
+typedef struct XHCITRB {
+    uint64_t parameter;
+    uint32_t status;
+    uint32_t control;
+    dma_addr_t addr;
+    bool ccs;
+} XHCITRB;
+
+#define TRB_TYPE_SHIFT          10
+#define TRB_TYPE_MASK       0x3f
+#define TRB_TYPE(t)         (((t).control >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK)
+
+#define TRB_TR_IDT          (1 << 6)
 
 enum xhci_flags {
     XHCI_FLAG_ENABLE_STREAMS = 1,
@@ -128,7 +147,29 @@ typedef struct XHCIPort {
     uint32_t speedmask;
     char name[20];
     MemoryRegion mem;
+    QEMUTimer *reset_timer;
+    bool warm_reset;
 } XHCIPort;
+
+/* A Supported Protocol, and the ports that have it */
+typedef struct XHCIProtocol {
+    uint8_t major;
+    uint8_t minor;      /* two digits: 0x10 for USB 3.1 */
+    uint8_t first;
+    uint8_t count;
+} XHCIProtocol;
+
+typedef struct XHCIScratchpad {
+    dma_addr_t addr;
+    uint64_t stamp;     /* what the controller last wrote there */
+} XHCIScratchpad;
+
+/* What becomes of a transfer */
+typedef struct XHCIFate {
+    TRBCCode ccode;     /* the error to end with, or CC_SUCCESS */
+    uint64_t delay_ns;
+    bool lost;
+} XHCIFate;
 
 typedef struct XHCISlot {
     bool enabled;
@@ -223,9 +264,82 @@ typedef struct XHCIState {
     XHCIRing cmd_ring;
 
     bool nec_quirks;
+
+    /* What the controller declares (hcd-xhci-declare.c) */
+    uint16_t version;           /* HCIVERSION */
+    bool context64;             /* HCCPARAMS1.CSZ */
+    uint8_t ist;                /* HCSPARAMS2.IST */
+    bool legacy_support;
+    char *protocols;
+    XHCIProtocol protocol[4];
+    unsigned int numprotocols;
+    uint8_t port_of[2][XHCI_MAXPORTS];  /* USB 2 and USB 3, by connector */
+    uint32_t ext_caps[40];
+    MemoryRegion mem_ext;
+    QEMUTimer *handoff_timer;
+
+    uint16_t numscratchpads;
+    XHCIScratchpad *scratchpad;
+    uint32_t next_scratchpad;
+    uint64_t scratchpad_writes;
+
+    /* Errors of the host fail its commands (hcd-xhci-check.c) */
+    bool strict;
+
+    /* How long the controller takes */
+    uint32_t reset_delay_us;
+    uint32_t port_reset_delay_us;
+    uint32_t command_delay_us;
+    QEMUTimer *reset_timer;
+    QEMUTimer *command_timer;
+
+    Error *migration_blocker;
+
+    struct {
+        XhciFaultList *rules;
+        bool no_irq;            /* for the next event */
+        bool lose_command;
+        dma_addr_t lost_command;    /* the command that never ends */
+        bool gone;              /* off the bus */
+        QEMUTimer *return_timer;
+        USBDevice *absent;      /* off the bus of the controller */
+        uint64_t absent_us;
+        QEMUBH *disconnect_bh;
+        QEMUTimer *connect_timer;
+        Error *migration_blocker;
+    } fault;
 } XHCIState;
 
 extern const VMStateDescription vmstate_xhci;
 bool xhci_get_flag(XHCIState *xhci, enum xhci_flags bit);
 void xhci_set_flag(XHCIState *xhci, enum xhci_flags bit);
+void xhci_host_system_error(XHCIState *xhci);
+
+/* hcd-xhci-declare.c */
+extern const MemoryRegionOps xhci_ext_ops;
+bool xhci_declare_ports(XHCIState *xhci, Error **errp);
+void xhci_declare_capabilities(XHCIState *xhci);
+void xhci_declare_reset(XHCIState *xhci);
+void xhci_declare_exit(XHCIState *xhci);
+bool xhci_scratchpads_take(XHCIState *xhci);
+bool xhci_scratchpads_use(XHCIState *xhci);
+void xhci_scratchpads_drop(XHCIState *xhci);
+
+/* hcd-xhci-check.c */
+bool xhci_check_address(XHCIState *xhci, const USBDevice *dev,
+                        const uint32_t *slot, const uint32_t *ep0);
+bool xhci_check_evaluate(const USBDevice *dev, const uint32_t *ep0);
+bool xhci_check_configure(const USBDevice *dev, unsigned int epid,
+                          const uint32_t *slot, const uint32_t *ep);
+void xhci_check_endpoint(const USBEndpoint *ep, const uint32_t *ctx);
+bool xhci_check_td(const USBDevice *dev, unsigned int epid,
+                   const uint32_t *ctx, const XHCITRB *trbs,
+                   unsigned int count);
+
+/* hcd-xhci-fault.c */
+void xhci_fault_add_property(Object *obj);
+void xhci_fault_init(XHCIState *xhci);
+void xhci_fault_exit(XHCIState *xhci);
+void xhci_fault_finalize(XHCIState *xhci);
+XHCIFate xhci_fault_transfer(XHCIState *xhci, const USBEndpoint *ep);
 #endif

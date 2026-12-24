@@ -26,6 +26,61 @@ therefore only a single USB bus) present in the system there is no
 need to use the bus= parameter when adding USB devices.
 
 
+Resembling a real xHCI controller
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A driver takes the paths that the controller declares. To run the paths that a
+real controller leads to, ``qemu-xhci`` can declare what that controller
+declares:
+
+``hci-version=UINT16`` (default: ``0x100``)
+  The version (HCIVERSION). From ``0x110`` on, HCCPARAMS2 declares the U3 Entry
+  Capability and the Large ESIT Payload Capability.
+
+``protocols=LIST``
+  The Supported Protocol capabilities, in their order, separated by ``+``. Each
+  is ``<version>:<first port>:<number of ports>``, for example
+  ``2.0:1:2+3.10:3:1+3.10:4:1``. The first port of USB 2 and the first port of
+  USB 3 share a connector, and so on. This overrides ``p2`` and ``p3``.
+
+``slots=UINT32``, ``intrs=UINT32``, ``ist=UINT8``
+  The number of device slots and interrupters, and the Isochronous Scheduling
+  Threshold.
+
+``context64=on|off`` (default: ``off``)
+  Contexts of 64 instead of 32 bytes.
+
+``scratchpads=UINT16`` (default: ``0``)
+  The number of scratchpad buffers. The controller keeps a stamp in each and
+  reports a Host System Error when it has changed, or when there is no buffer.
+
+``legacy-support=on|off`` (default: ``off``)
+  The USB Legacy Support capability. The firmware owns the controller until the
+  operating system asks for it.
+
+``reset-delay-us``, ``port-reset-delay-us``, ``command-delay-us`` (default: ``0``)
+  How long a reset of the controller, a reset of a port, and the start of the
+  commands on the command ring take.
+
+The controller compares the contexts and TRBs with the specification, the
+topology and the descriptors of the device, and logs what is wrong with
+``-d guest_errors``. With ``strict=on``, commands with contexts that are not
+valid also fail with a Parameter Error.
+
+The ``faults`` property makes the controller fail. It can be set at any time
+and holds a list of faults, each with the transfers that it befalls. For
+example, to end every 300th transfer of a device with a USB Transaction Error,
+and to take another device off the bus for two seconds:
+
+.. code-block:: console
+
+    (qemu) qom-set -j /machine/peripheral/xhci faults [{"kind":"transaction-error","device":"stick","every":300},{"kind":"disconnect","device":"kbd","count":1,"us":2000000}]
+
+``qom-get /machine/peripheral/xhci faults`` shows how often each fault has
+occurred. An empty list ends all faults. The kinds of faults and the conditions
+are described with the type ``XhciFault`` in the
+:doc:`QMP reference manual </interop/qemu-qmp-ref>`.
+
 EHCI controller support
 ^^^^^^^^^^^^^^^^^^^^^^^
 

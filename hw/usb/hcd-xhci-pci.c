@@ -232,6 +232,7 @@ static void xhci_instance_init(Object *obj)
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
     object_initialize_child(obj, "xhci-core", &s->xhci, TYPE_XHCI);
     qdev_alias_all_properties(DEVICE(&s->xhci), obj);
+    object_property_add_alias(obj, "faults", OBJECT(&s->xhci), "faults");
 }
 
 static const Property xhci_pci_properties[] = {
@@ -273,10 +274,35 @@ static const TypeInfo xhci_pci_info = {
     },
 };
 
+static uint32_t xhci_pci_read_config(PCIDevice *dev, uint32_t address, int len)
+{
+    if (XHCI_PCI(dev)->xhci.fault.gone) {
+        return MAKE_64BIT_MASK(0, len * 8);
+    }
+
+    return pci_default_read_config(dev, address, len);
+}
+
+static void xhci_pci_write_config(PCIDevice *dev, uint32_t address,
+                                  uint32_t val, int len)
+{
+    if (!XHCI_PCI(dev)->xhci.fault.gone) {
+        pci_default_write_config(dev, address, val, len);
+    }
+}
+
+static const Property qemu_xhci_properties[] = {
+    DEFINE_PROP_UINT32("intrs", XHCIPciState, xhci.numintrs, XHCI_MAXINTRS),
+    DEFINE_PROP_UINT32("slots", XHCIPciState, xhci.numslots, XHCI_MAXSLOTS),
+};
+
 static void qemu_xhci_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
+    device_class_set_props(DEVICE_CLASS(klass), qemu_xhci_properties);
+    k->config_read  = xhci_pci_read_config;
+    k->config_write = xhci_pci_write_config;
     k->vendor_id    = PCI_VENDOR_ID_REDHAT;
     k->device_id    = PCI_DEVICE_ID_REDHAT_XHCI;
     k->revision     = 0x01;
@@ -285,12 +311,12 @@ static void qemu_xhci_class_init(ObjectClass *klass, const void *data)
 static void qemu_xhci_instance_init(Object *obj)
 {
     XHCIPciState *s = XHCI_PCI(obj);
-    XHCIState *xhci = &s->xhci;
 
     s->msi      = ON_OFF_AUTO_OFF;
     s->msix     = ON_OFF_AUTO_AUTO;
-    xhci->numintrs = XHCI_MAXINTRS;
-    xhci->numslots = XHCI_MAXSLOTS;
+    /* The defaults of these were lost when the child was initialized */
+    s->xhci.numintrs = XHCI_MAXINTRS;
+    s->xhci.numslots = XHCI_MAXSLOTS;
 }
 
 static const TypeInfo qemu_xhci_info = {

@@ -24,6 +24,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/queue.h"
+#include "migration/blocker.h"
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "trace.h"
@@ -50,11 +51,12 @@
 #define LEN_DOORBELL    ((XHCI_MAXSLOTS + 1) * 0x20)
 
 #define OFF_OPER        LEN_CAP
+#define OFF_EXTENDED    0x800
 #define OFF_RUNTIME     0x1000
 #define OFF_DOORBELL    0x2000
 
-#if (OFF_OPER + LEN_OPER) > OFF_RUNTIME
-#error Increase OFF_RUNTIME
+#if (OFF_OPER + LEN_OPER) > OFF_EXTENDED
+#error Increase OFF_EXTENDED
 #endif
 #if (OFF_RUNTIME + LEN_RUNTIME) > OFF_DOORBELL
 #error Increase OFF_DOORBELL
@@ -73,6 +75,9 @@
 #define USBCMD_CRS      (1<<9)
 #define USBCMD_EWE      (1<<10)
 #define USBCMD_EU3S     (1<<11)
+
+#define CONFIG_SLOTS    0xff
+#define CONFIG_U3E      (1 << 8)
 
 #define USBSTS_HCH      (1<<0)
 #define USBSTS_HSE      (1<<2)
@@ -125,15 +130,6 @@
 
 #define ERDP_EHB        (1<<3)
 
-#define TRB_SIZE 16
-typedef struct XHCITRB {
-    uint64_t parameter;
-    uint32_t status;
-    uint32_t control;
-    dma_addr_t addr;
-    bool ccs;
-} XHCITRB;
-
 enum {
     PLS_U0              =  0,
     PLS_U1              =  1,
@@ -153,10 +149,6 @@ enum {
 #define CR_LINK TR_LINK
 
 #define TRB_C               (1<<0)
-#define TRB_TYPE_SHIFT          10
-#define TRB_TYPE_MASK       0x3f
-#define TRB_TYPE(t)         (((t).control >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK)
-
 #define TRB_EV_ED           (1<<2)
 
 #define TRB_TR_ENT          (1<<1)
@@ -164,7 +156,6 @@ enum {
 #define TRB_TR_NS           (1<<3)
 #define TRB_TR_CH           (1<<4)
 #define TRB_TR_IOC          (1<<5)
-#define TRB_TR_IDT          (1<<6)
 #define TRB_TR_TBC_SHIFT        7
 #define TRB_TR_TBC_MASK     0x3
 #define TRB_TR_BEI          (1<<9)
@@ -239,6 +230,8 @@ typedef struct XHCITransfer {
     bool running_async;
     bool running_retry;
     bool complete;
+    bool lost;              /* a fault: it never ends */
+    int64_t hold_until;     /* a fault: when it starts */
     bool int_req;
     unsigned int iso_pkts;
     unsigned int streamid;
@@ -280,6 +273,9 @@ struct XHCIEPContext {
     unsigned int max_psize;
     uint32_t state;
     uint32_t kick_active;
+    uint32_t declared[2];   /* the start of the context, from the host */
+    bool checked;
+    bool faulty_td;
 
     /* streams */
     unsigned int max_pstreams;
@@ -473,6 +469,29 @@ static void xhci_die(XHCIState *xhci)
     DPRINTF("xhci: asserted controller error\n");
 }
 
+void xhci_host_system_error(XHCIState *xhci)
+{
+    xhci->usbsts |= USBSTS_HSE | USBSTS_HCH;
+    xhci->crcr_low &= ~CRCR_CRR;
+}
+
+/* The host may only touch USBSTS until the controller is ready (5.4.2) */
+static bool xhci_is_ready(XHCIState *xhci, const char *what)
+{
+    if (xhci->usbsts & USBSTS_CNR) {
+        XHCI_GUEST_ERR("%s written while USBSTS.CNR is set", what);
+        return false;
+    }
+    return true;
+}
+
+/* The place of a context in a Device Context or an Input Context */
+static dma_addr_t xhci_context(const XHCIState *xhci, dma_addr_t base,
+                               unsigned int index)
+{
+    return base + ((dma_addr_t)index << (xhci->context64 ? 6 : 5));
+}
+
 static inline dma_addr_t xhci_addr64(uint32_t low, uint32_t high)
 {
     if (sizeof(dma_addr_t) == 4) {
@@ -553,8 +572,6 @@ static bool xhci_read_dcbaa(XHCIState *xhci, unsigned int slotid,
 
 static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
 {
-    int index;
-
     if (!uport->dev) {
         return NULL;
     }
@@ -562,15 +579,12 @@ static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
     case USB_SPEED_LOW:
     case USB_SPEED_FULL:
     case USB_SPEED_HIGH:
-        index = uport->index + xhci->numports_3;
-        break;
+        return &xhci->ports[xhci->port_of[0][uport->index]];
     case USB_SPEED_SUPER:
-        index = uport->index;
-        break;
+        return &xhci->ports[xhci->port_of[1][uport->index]];
     default:
         return NULL;
     }
-    return &xhci->ports[index];
 }
 
 static void xhci_intr_update(XHCIState *xhci, int v)
@@ -611,6 +625,10 @@ static void xhci_intr_raise(XHCIState *xhci, int v)
     }
 
     if (!(xhci->usbcmd & USBCMD_INTE)) {
+        return;
+    }
+    if (xhci->fault.no_irq) {
+        xhci->fault.no_irq = false;
         return;
     }
     if (xhci->intr_raise) {
@@ -868,6 +886,13 @@ static void xhci_er_reset(XHCIState *xhci, int v)
 static void xhci_run(XHCIState *xhci)
 {
     trace_usb_xhci_run();
+    if (!(xhci->config & CONFIG_SLOTS)) {
+        XHCI_GUEST_ERR("no device slots are enabled in the CONFIG register");
+    }
+    if (!xhci_scratchpads_take(xhci)) {
+        xhci_host_system_error(xhci);
+        return;
+    }
     xhci->usbsts &= ~USBSTS_HCH;
     xhci->mfindex_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
@@ -1146,6 +1171,8 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
 
     epctx->type = (ctx[1] >> EP_TYPE_SHIFT) & EP_TYPE_MASK;
     epctx->pctx = pctx;
+    epctx->declared[0] = ctx[0];
+    epctx->declared[1] = ctx[1];
     epctx->max_psize = ctx[1]>>16;
     epctx->max_psize *= 1+((ctx[1]>>8)&0xff);
     epctx->max_pstreams = (ctx[0] >> 10) & epctx->xhci->max_pstreams_mask;
@@ -1234,9 +1261,14 @@ static int xhci_ep_nuke_one_xfer(XHCITransfer *t, TRBCCode report)
 {
     int killed = 0;
 
-    if (report && (t->running_async || t->running_retry)) {
+    if (report && (t->running_async || t->running_retry || t->lost)) {
         t->status = report;
         xhci_xfer_report(t);
+    }
+
+    if (t->lost) {
+        t->lost = false;
+        killed = 1;
     }
 
     if (t->running_async) {
@@ -1632,6 +1664,58 @@ static void xhci_stall_ep(XHCITransfer *xfer)
     }
 }
 
+/*
+ * A transfer is about to start for the first time. Returns true if a fault has
+ * dealt with it.
+ */
+static bool xhci_xfer_is_faulty(XHCITransfer *xfer)
+{
+    XHCIEPContext *epctx = xfer->epctx;
+    USBEndpoint *ep = xhci_epid_to_usbep(epctx);
+    XHCIFate fate;
+
+    if (!ep) {
+        return false;
+    }
+
+    if (epctx->epid != 1) {
+        if (!epctx->checked) {
+            epctx->checked = true;
+            xhci_check_endpoint(ep, epctx->declared);
+        }
+        /* Once an endpoint has had an error, the same would be found often */
+        epctx->faulty_td = epctx->faulty_td ||
+                           !xhci_check_td(ep->dev, epctx->epid,
+                                          epctx->declared, xfer->trbs,
+                                          xfer->trb_count);
+    }
+
+    if (!epctx->xhci->fault.rules) {
+        return false;
+    }
+
+    fate = xhci_fault_transfer(epctx->xhci, ep);
+    if (fate.lost) {
+        xfer->lost = true;
+        return true;
+    }
+    if (fate.delay_ns) {
+        xfer->hold_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           fate.delay_ns;
+        xfer->running_retry = true;
+        timer_mod(epctx->kick_timer, xfer->hold_until);
+        return true;
+    }
+    if (fate.ccode != CC_SUCCESS) {
+        xfer->status = fate.ccode;
+        xfer->complete = true;
+        xhci_xfer_report(xfer);
+        xhci_stall_ep(xfer);
+        return true;
+    }
+    return false;
+}
+
 static int xhci_setup_packet(XHCITransfer *xfer)
 {
     USBEndpoint *ep;
@@ -1760,6 +1844,10 @@ static int xhci_fire_ctl_transfer(XHCIState *xhci, XHCITransfer *xfer)
     xfer->iso_xfer = false;
     xfer->timed_xfer = false;
 
+    if (xhci_xfer_is_faulty(xfer)) {
+        return 0;
+    }
+
     if (xhci_setup_packet(xfer) < 0) {
         return -1;
     }
@@ -1823,6 +1911,10 @@ static int xhci_submit(XHCIState *xhci, XHCITransfer *xfer, XHCIEPContext *epctx
     DPRINTF("xhci_submit(slotid=%d,epid=%d)\n", epctx->slotid, epctx->epid);
 
     xfer->in_xfer = epctx->type>>2;
+
+    if (xhci_xfer_is_faulty(xfer)) {
+        return 0;
+    }
 
     switch(epctx->type) {
     case ET_INTR_OUT:
@@ -1922,6 +2014,15 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     trace_usb_xhci_ep_kick(epctx->slotid, epctx->epid, streamid);
     assert(!epctx->kick_active);
 
+    if (!xhci_running(xhci) || xhci->fault.gone) {
+        return;
+    }
+
+    xfer = QTAILQ_FIRST(&epctx->transfers);
+    if (xfer && xfer->lost) {
+        return;
+    }
+
     /* If the device has been detached, but the guest has not noticed this
        yet the 2 above checks will succeed, but we must NOT continue */
     if (!xhci_slot_ok(xhci, epctx->slotid)) {
@@ -1933,6 +2034,12 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
 
         trace_usb_xhci_xfer_retry(xfer);
         assert(xfer->running_retry);
+        if (xfer->hold_until) {
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < xfer->hold_until) {
+                return;
+            }
+            xfer->hold_until = 0;
+        }
         if (xfer->timed_xfer) {
             /* time to kick the transfer? */
             mfindex = xhci_mfindex_get(xhci);
@@ -1945,6 +2052,9 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         }
         if (xhci_setup_packet(xfer) < 0) {
             return;
+        }
+        if (epctx->epid == 1) {
+            xfer->packet.parameter = xfer->trbs[0].parameter;
         }
         usb_handle_packet(xfer->packet.ep->dev, &xfer->packet);
         if (xfer->packet.status == USB_RET_NAK) {
@@ -2017,7 +2127,12 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
         }
         xfer->streamid = streamid;
 
-        if (epctx->epid == 1) {
+        if (TRB_TYPE(xfer->trbs[0]) == TR_NOOP) {
+            /* No Op: nothing goes over the bus (6.4.1.4) */
+            xfer->status = CC_SUCCESS;
+            xfer->complete = true;
+            xhci_xfer_report(xfer);
+        } else if (epctx->epid == 1) {
             xhci_fire_ctl_transfer(xhci, xfer);
         } else {
             xhci_fire_transfer(xhci, xfer, epctx);
@@ -2033,7 +2148,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
             xfer = NULL;
         }
 
-        if (epctx->state == EP_HALTED) {
+        if (epctx->state == EP_HALTED || (xfer != NULL && xfer->lost)) {
             break;
         }
         if (xfer != NULL && xfer->running_retry) {
@@ -2118,6 +2233,7 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
                                   uint64_t pictx, bool bsr)
 {
     XHCISlot *slot;
+    XHCIPort *port;
     USBPort *uport;
     USBDevice *dev;
     dma_addr_t ictx, octx;
@@ -2145,8 +2261,10 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_read_u32s(xhci, ictx+64, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, 1), slot_ctx,
+                       sizeof(slot_ctx));
+    xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, 2), ep0_ctx,
+                       sizeof(ep0_ctx));
 
     DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2178,6 +2296,17 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         }
     }
 
+    port = &xhci->ports[extract32(slot_ctx[1], 16, 8) - 1];
+    if (!(port->portsc & PORTSC_PED)) {
+        XHCI_GUEST_ERR("Address Device through port %u, which is not enabled",
+                       port->portnr);
+        return CC_USB_TRANSACTION_ERROR;
+    }
+
+    if (!xhci_check_address(xhci, dev, slot_ctx, ep0_ctx) && xhci->strict) {
+        return CC_PARAMETER_ERROR;
+    }
+
     slot = &xhci->slots[slotid-1];
     slot->uport = uport;
     slot->ctx = octx;
@@ -2204,7 +2333,8 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         usb_packet_cleanup(&p);
     }
 
-    res = xhci_enable_ep(xhci, slotid, 1, octx+32, ep0_ctx);
+    res = xhci_enable_ep(xhci, slotid, 1, xhci_context(xhci, octx, 1),
+                         ep0_ctx);
 
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2212,12 +2342,46 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
             ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
     xhci_dma_write_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_write_u32s(xhci, xhci_context(xhci, octx, 1), ep0_ctx,
+                        sizeof(ep0_ctx));
 
     xhci->slots[slotid-1].addressed = 1;
     return res;
 }
 
+
+static bool xhci_configure_is_sound(XHCIState *xhci, unsigned int slotid,
+                                    dma_addr_t ictx, const uint32_t *ictl_ctx,
+                                    const uint32_t *islot_ctx)
+{
+    XHCISlot *slot = &xhci->slots[slotid - 1];
+    bool sound = true;
+    int i;
+
+    if (!slot->uport || !slot->uport->dev) {
+        return true;
+    }
+
+    for (i = 2; i <= 31; i++) {
+        uint32_t ep_ctx[5];
+
+        if (!(ictl_ctx[1] & (1u << i))) {
+            continue;
+        }
+
+        if (slot->eps[i - 1] && !(ictl_ctx[0] & (1u << i))) {
+            XHCI_GUEST_ERR("slot %u: endpoint context %d is added, but it is "
+                           "in use and not dropped", slotid, i);
+            sound = false;
+        }
+
+        xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, i + 1), ep_ctx,
+                           sizeof(ep_ctx));
+        sound &= xhci_check_configure(slot->uport->dev, i, islot_ctx, ep_ctx);
+    }
+
+    return sound;
+}
 
 static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
                                   uint64_t pictx, bool dc)
@@ -2264,12 +2428,18 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+    xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, 1), islot_ctx,
+                       sizeof(islot_ctx));
     xhci_dma_read_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
 
     if (SLOT_STATE(slot_ctx[3]) < SLOT_ADDRESSED) {
         DPRINTF("xhci: invalid slot state %08x\n", slot_ctx[3]);
         return CC_CONTEXT_STATE_ERROR;
+    }
+
+    if (!xhci_configure_is_sound(xhci, slotid, ictx, ictl_ctx, islot_ctx) &&
+        xhci->strict) {
+        return CC_PARAMETER_ERROR;
     }
 
     xhci_free_device_streams(xhci, slotid, ictl_ctx[0] | ictl_ctx[1]);
@@ -2279,19 +2449,22 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
             xhci_disable_ep(xhci, slotid, i);
         }
         if (ictl_ctx[1] & (1<<i)) {
-            xhci_dma_read_u32s(xhci, ictx+32+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, i + 1), ep_ctx,
+                               sizeof(ep_ctx));
             DPRINTF("xhci: input ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
             xhci_disable_ep(xhci, slotid, i);
-            res = xhci_enable_ep(xhci, slotid, i, octx+(32*i), ep_ctx);
+            res = xhci_enable_ep(xhci, slotid, i, xhci_context(xhci, octx, i),
+                                 ep_ctx);
             if (res != CC_SUCCESS) {
                 return res;
             }
             DPRINTF("xhci: output ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
-            xhci_dma_write_u32s(xhci, octx+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_write_u32s(xhci, xhci_context(xhci, octx, i), ep_ctx,
+                                sizeof(ep_ctx));
         }
     }
 
@@ -2310,6 +2483,10 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
     slot_ctx[0] &= ~(SLOT_CONTEXT_ENTRIES_MASK << SLOT_CONTEXT_ENTRIES_SHIFT);
     slot_ctx[0] |= islot_ctx[0] & (SLOT_CONTEXT_ENTRIES_MASK <<
                                    SLOT_CONTEXT_ENTRIES_SHIFT);
+    /* A hub: Hub, Multi-TT, Number of Ports and TT Think Time */
+    slot_ctx[0] = deposit32(slot_ctx[0], 25, 2, extract32(islot_ctx[0], 25, 2));
+    slot_ctx[1] = deposit32(slot_ctx[1], 24, 8, extract32(islot_ctx[1], 24, 8));
+    slot_ctx[2] = deposit32(slot_ctx[2], 16, 2, extract32(islot_ctx[2], 16, 2));
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
 
@@ -2347,7 +2524,8 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x1) {
-        xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+        xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, 1), islot_ctx,
+                           sizeof(islot_ctx));
 
         DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
                 islot_ctx[0], islot_ctx[1], islot_ctx[2], islot_ctx[3]);
@@ -2367,13 +2545,22 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x2) {
-        xhci_dma_read_u32s(xhci, ictx+64, iep0_ctx, sizeof(iep0_ctx));
+        USBPort *uport = xhci->slots[slotid - 1].uport;
+
+        xhci_dma_read_u32s(xhci, xhci_context(xhci, ictx, 2), iep0_ctx,
+                           sizeof(iep0_ctx));
 
         DPRINTF("xhci: input ep0 context: %08x %08x %08x %08x %08x\n",
                 iep0_ctx[0], iep0_ctx[1], iep0_ctx[2],
                 iep0_ctx[3], iep0_ctx[4]);
 
-        xhci_dma_read_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        if (uport && uport->dev && !xhci_check_evaluate(uport->dev, iep0_ctx) &&
+            xhci->strict) {
+            return CC_PARAMETER_ERROR;
+        }
+
+        xhci_dma_read_u32s(xhci, xhci_context(xhci, octx, 1), ep0_ctx,
+                           sizeof(ep0_ctx));
 
         ep0_ctx[1] &= ~0xFFFF0000; /* max packet size*/
         ep0_ctx[1] |= iep0_ctx[1] & 0xFFFF0000;
@@ -2381,7 +2568,8 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
         DPRINTF("xhci: output ep0 context: %08x %08x %08x %08x %08x\n",
                 ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
-        xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        xhci_dma_write_u32s(xhci, xhci_context(xhci, octx, 1), ep0_ctx,
+                            sizeof(ep0_ctx));
     }
 
     return CC_SUCCESS;
@@ -2499,26 +2687,37 @@ static void xhci_process_commands(XHCIState *xhci)
     TRBType type;
     XHCIEvent event = {ER_COMMAND_COMPLETE, CC_SUCCESS};
     dma_addr_t addr;
-    unsigned int i, slotid = 0, count = 0;
+    unsigned int i, numslots, slotid = 0, count = 0;
 
     DPRINTF("xhci_process_commands()\n");
-    if (!xhci_running(xhci)) {
+    if (!xhci_running(xhci) || xhci->fault.gone || xhci->fault.lost_command) {
         DPRINTF("xhci_process_commands() called while xHC stopped or paused\n");
         return;
     }
 
-    xhci->crcr_low |= CRCR_CRR;
+    if (!xhci_scratchpads_use(xhci)) {
+        xhci_host_system_error(xhci);
+        return;
+    }
+
+    numslots = MIN(xhci->numslots, xhci->config & CONFIG_SLOTS);
 
     while ((type = xhci_ring_fetch(xhci, &xhci->cmd_ring, &trb, &addr))) {
+        if (xhci->fault.lose_command) {
+            xhci->fault.lose_command = false;
+            xhci->fault.lost_command = addr;
+            return;
+        }
+
         event.ptr = addr;
         switch (type) {
         case CR_ENABLE_SLOT:
-            for (i = 0; i < xhci->numslots; i++) {
+            for (i = 0; i < numslots; i++) {
                 if (!xhci->slots[i].enabled) {
                     break;
                 }
             }
-            if (i >= xhci->numslots) {
+            if (i >= numslots) {
                 DPRINTF("xhci: no device slots available\n");
                 event.ccode = CC_NO_SLOTS_ERROR;
             } else {
@@ -2627,6 +2826,50 @@ static void xhci_process_commands(XHCIState *xhci)
     }
 }
 
+static void xhci_command_timer(void *opaque)
+{
+    XHCIState *xhci = opaque;
+    MemReentrancyGuard *guard = &xhci->parent.mem_reentrancy_guard;
+
+    assert(!guard->engaged_in_io);
+    guard->engaged_in_io = true;
+    xhci_process_commands(xhci);
+    guard->engaged_in_io = false;
+}
+
+static void xhci_start_commands(XHCIState *xhci)
+{
+    if (!xhci_running(xhci)) {
+        return;
+    }
+
+    xhci->crcr_low |= CRCR_CRR;
+    if (!xhci->command_delay_us) {
+        xhci_process_commands(xhci);
+    } else if (!timer_pending(xhci->command_timer)) {
+        timer_mod(xhci->command_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                       xhci->command_delay_us * SCALE_US);
+    }
+}
+
+/* Command Stop or Command Abort (4.6.1.1 and 4.6.1.2) */
+static void xhci_stop_commands(XHCIState *xhci)
+{
+    XHCIEvent event = {ER_COMMAND_COMPLETE, CC_COMMAND_ABORTED};
+
+    if (xhci->fault.lost_command) {
+        event.ptr = xhci->fault.lost_command;
+        xhci->fault.lost_command = 0;
+        xhci_event(xhci, &event, 0);
+    }
+
+    timer_del(xhci->command_timer);
+    xhci->crcr_low &= ~CRCR_CRR;
+    event.ccode = CC_COMMAND_RING_STOPPED;
+    event.ptr = xhci->cmd_ring.dequeue;
+    xhci_event(xhci, &event, 0);
+}
+
 static bool xhci_port_have_device(XHCIPort *port)
 {
     if (!port->uport->dev || !port->uport->dev->attached) {
@@ -2687,11 +2930,10 @@ static void xhci_port_update(XHCIPort *port, int is_detach)
     xhci_port_notify(port, PORTSC_CSC);
 }
 
-static void xhci_port_reset(XHCIPort *port, bool warm_reset)
+static void xhci_port_finish_reset(XHCIPort *port, bool warm_reset)
 {
-    trace_usb_xhci_port_reset(port->portnr, warm_reset);
-
     if (!xhci_port_have_device(port)) {
+        port->portsc &= ~PORTSC_PR;
         return;
     }
 
@@ -2716,9 +2958,41 @@ static void xhci_port_reset(XHCIPort *port, bool warm_reset)
     xhci_port_notify(port, PORTSC_PRC);
 }
 
-static void xhci_reset(DeviceState *dev)
+static void xhci_port_reset_timer(void *opaque)
 {
-    XHCIState *xhci = XHCI(dev);
+    XHCIPort *port = opaque;
+    MemReentrancyGuard *guard = &port->xhci->parent.mem_reentrancy_guard;
+
+    assert(!guard->engaged_in_io);
+    guard->engaged_in_io = true;
+    xhci_port_finish_reset(port, port->warm_reset);
+    guard->engaged_in_io = false;
+}
+
+static void xhci_port_reset(XHCIPort *port, bool warm_reset)
+{
+    uint32_t delay_us = port->xhci->port_reset_delay_us;
+
+    trace_usb_xhci_port_reset(port->portnr, warm_reset);
+
+    if (!xhci_port_have_device(port)) {
+        return;
+    }
+
+    if (!delay_us) {
+        xhci_port_finish_reset(port, warm_reset);
+        return;
+    }
+
+    port->portsc &= ~PORTSC_PED;
+    port->portsc |= PORTSC_PR;
+    port->warm_reset = warm_reset;
+    timer_mod(port->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                 delay_us * SCALE_US);
+}
+
+static void xhci_reset_registers(XHCIState *xhci)
+{
     int i;
 
     trace_usb_xhci_reset();
@@ -2734,12 +3008,17 @@ static void xhci_reset(DeviceState *dev)
     xhci->dcbaap_low = 0;
     xhci->dcbaap_high = 0;
     xhci->config = 0;
+    xhci->fault.lost_command = 0;
+    xhci->fault.no_irq = false;
+    timer_del(xhci->command_timer);
+    xhci_scratchpads_drop(xhci);
 
     for (i = 0; i < xhci->numslots; i++) {
         xhci_disable_slot(xhci, i+1);
     }
 
     for (i = 0; i < xhci->numports; i++) {
+        timer_del(xhci->ports[i].reset_timer);
         xhci_port_update(xhci->ports + i, 0);
     }
 
@@ -2767,26 +3046,28 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
     XHCIState *xhci = ptr;
     uint32_t ret;
 
+    if (xhci->fault.gone) {
+        return UINT32_MAX;
+    }
+
     switch (reg) {
     case 0x00: /* HCIVERSION, CAPLENGTH */
-        ret = 0x01000000 | LEN_CAP;
+        ret = (uint32_t)xhci->version << 16 | LEN_CAP;
         break;
     case 0x04: /* HCSPARAMS 1 */
         ret = ((xhci->numports_2+xhci->numports_3)<<24)
             | (xhci->numintrs<<8) | xhci->numslots;
         break;
     case 0x08: /* HCSPARAMS 2 */
-        ret = 0x0000000f;
+        ret = xhci->ist | (xhci->numscratchpads & 0x1f) << 27 |
+              (xhci->numscratchpads >> 5) << 21;
         break;
     case 0x0c: /* HCSPARAMS 3 */
         ret = 0x00000000;
         break;
-    case 0x10: /* HCCPARAMS */
-        if (sizeof(dma_addr_t) == 4) {
-            ret = 0x00080000 | (xhci->max_pstreams_mask << 12);
-        } else {
-            ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
-        }
+    case 0x10: /* HCCPARAMS 1: xECP, MaxPSASize, NSS, CSZ, AC64 */
+        ret = (OFF_EXTENDED / 4) << 16 | xhci->max_pstreams_mask << 12 |
+              1 << 7 | xhci->context64 << 2 | (sizeof(dma_addr_t) > 4);
         break;
     case 0x14: /* DBOFF */
         ret = OFF_DOORBELL;
@@ -2795,30 +3076,8 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = OFF_RUNTIME;
         break;
 
-    /* extended capabilities */
-    case 0x20: /* Supported Protocol:00 */
-        ret = 0x02000402; /* USB 2.0 */
-        break;
-    case 0x24: /* Supported Protocol:04 */
-        ret = 0x20425355; /* "USB " */
-        break;
-    case 0x28: /* Supported Protocol:08 */
-        ret = (xhci->numports_2 << 8) | (xhci->numports_3 + 1);
-        break;
-    case 0x2c: /* Supported Protocol:0c */
-        ret = 0x00000000; /* reserved */
-        break;
-    case 0x30: /* Supported Protocol:00 */
-        ret = 0x03000002; /* USB 3.0 */
-        break;
-    case 0x34: /* Supported Protocol:04 */
-        ret = 0x20425355; /* "USB " */
-        break;
-    case 0x38: /* Supported Protocol:08 */
-        ret = (xhci->numports_3 << 8) | 1;
-        break;
-    case 0x3c: /* Supported Protocol:0c */
-        ret = 0x00000000; /* reserved */
+    case 0x1c: /* HCCPARAMS 2: U3C, LEC */
+        ret = xhci->version >= 0x110 ? 1 << 0 | 1 << 4 : 0;
         break;
     default:
         trace_usb_xhci_unimplemented("cap read", reg);
@@ -2833,6 +3092,10 @@ static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
 {
     XHCIPort *port = ptr;
     uint32_t ret;
+
+    if (port->xhci->fault.gone) {
+        return UINT32_MAX;
+    }
 
     switch (reg) {
     case 0x00: /* PORTSC */
@@ -2865,6 +3128,11 @@ static void xhci_port_write(void *ptr, hwaddr reg,
     uint32_t portsc, notify;
 
     trace_usb_xhci_port_write(port->portnr, reg, val);
+
+    if (port->xhci->fault.gone ||
+        !xhci_is_ready(port->xhci, "a port register")) {
+        return;
+    }
 
     switch (reg) {
     case 0x00: /* PORTSC */
@@ -2899,6 +3167,9 @@ static void xhci_port_write(void *ptr, hwaddr reg,
                 if (old_pls < PLS_U3) {
                     set_field(&portsc, new_pls, PORTSC_PLS);
                     trace_usb_xhci_port_link(port->portnr, new_pls);
+                    if (port->xhci->config & CONFIG_U3E) {
+                        notify = PORTSC_PLC;
+                    }
                 }
                 break;
             case PLS_RESUME:
@@ -2943,6 +3214,10 @@ static uint64_t xhci_oper_read(void *ptr, hwaddr reg, unsigned size)
     XHCIState *xhci = ptr;
     uint32_t ret;
 
+    if (xhci->fault.gone) {
+        return MAKE_64BIT_MASK(0, size * 8);
+    }
+
     switch (reg) {
     case 0x00: /* USBCMD */
         ret = xhci->usbcmd;
@@ -2980,12 +3255,42 @@ static uint64_t xhci_oper_read(void *ptr, hwaddr reg, unsigned size)
     return ret;
 }
 
+static void xhci_reset_timer(void *opaque)
+{
+    XHCIState *xhci = opaque;
+    MemReentrancyGuard *guard = &xhci->parent.mem_reentrancy_guard;
+
+    assert(!guard->engaged_in_io);
+    guard->engaged_in_io = true;
+    xhci_reset_registers(xhci);
+    guard->engaged_in_io = false;
+}
+
+/* HCRST: the controller is not ready until the reset is done */
+static void xhci_start_reset(XHCIState *xhci)
+{
+    if (!xhci->reset_delay_us) {
+        xhci_reset_registers(xhci);
+        return;
+    }
+
+    xhci->usbcmd |= USBCMD_HCRST;
+    xhci->usbsts |= USBSTS_HCH | USBSTS_CNR;
+    timer_mod(xhci->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                 xhci->reset_delay_us * SCALE_US);
+}
+
 static void xhci_oper_write(void *ptr, hwaddr reg,
                             uint64_t val, unsigned size)
 {
     XHCIState *xhci = XHCI(ptr);
 
     trace_usb_xhci_oper_write(reg, val);
+
+    if (xhci->fault.gone ||
+        (reg != 0x04 && !xhci_is_ready(xhci, "an operational register"))) {
+        return;
+    }
 
     switch (reg) {
     case 0x00: /* USBCMD */
@@ -3005,7 +3310,7 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         xhci->usbcmd = val & 0xc0f;
         xhci_mfwrap_update(xhci);
         if (val & USBCMD_HCRST) {
-            xhci_reset(DEVICE(xhci));
+            xhci_start_reset(xhci);
         }
         xhci_intr_update(xhci, 0);
         break;
@@ -3024,11 +3329,11 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         break;
     case 0x1c: /* CRCR high */
         xhci->crcr_high = val;
-        if (xhci->crcr_low & (CRCR_CA|CRCR_CS) && (xhci->crcr_low & CRCR_CRR)) {
-            XHCIEvent event = {ER_COMMAND_COMPLETE, CC_COMMAND_RING_STOPPED};
-            xhci->crcr_low &= ~CRCR_CRR;
-            xhci_event(xhci, &event, 0);
-            DPRINTF("xhci: command ring stopped (CRCR=%08x)\n", xhci->crcr_low);
+        if (xhci->crcr_low & CRCR_CRR) {
+            if (xhci->crcr_low & CRCR_CA ||
+                (xhci->crcr_low & CRCR_CS && !xhci->fault.lost_command)) {
+                xhci_stop_commands(xhci);
+            }
         } else {
             dma_addr_t base = xhci_addr64(xhci->crcr_low & ~0x3f, val);
             xhci_ring_init(xhci, &xhci->cmd_ring, base);
@@ -3042,7 +3347,10 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         xhci->dcbaap_high = val;
         break;
     case 0x38: /* CONFIG */
-        xhci->config = val & 0xff;
+        xhci->config = val & CONFIG_SLOTS;
+        if (xhci->version >= 0x110) {
+            xhci->config |= val & CONFIG_U3E;
+        }
         break;
     default:
         trace_usb_xhci_unimplemented("oper write", reg);
@@ -3054,6 +3362,10 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
 {
     XHCIState *xhci = ptr;
     uint32_t ret = 0;
+
+    if (xhci->fault.gone) {
+        return MAKE_64BIT_MASK(0, size * 8);
+    }
 
     if (reg < 0x20) {
         switch (reg) {
@@ -3111,6 +3423,10 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
     int v;
 
     trace_usb_xhci_runtime_write(reg, val);
+
+    if (xhci->fault.gone) {
+        return;
+    }
 
     if (reg < 0x20) {
         trace_usb_xhci_unimplemented("runtime write", reg);
@@ -3191,6 +3507,10 @@ static void xhci_doorbell_write(void *ptr, hwaddr reg,
 
     trace_usb_xhci_doorbell_write(reg, val);
 
+    if (xhci->fault.gone || !xhci_is_ready(xhci, "a doorbell")) {
+        return;
+    }
+
     if (!xhci_running(xhci)) {
         DPRINTF("xhci: wrote doorbell while xHC stopped or paused\n");
         return;
@@ -3200,19 +3520,18 @@ static void xhci_doorbell_write(void *ptr, hwaddr reg,
 
     if (reg == 0) {
         if (val == 0) {
-            xhci_process_commands(xhci);
+            xhci_start_commands(xhci);
         } else {
-            DPRINTF("xhci: bad doorbell 0 write: 0x%x\n",
-                    (uint32_t)val);
+            XHCI_GUEST_ERR("doorbell 0 written with 0x%x", (uint32_t)val);
         }
     } else {
         epid = val & 0xff;
         streamid = (val >> 16) & 0xffff;
         if (reg > xhci->numslots) {
-            DPRINTF("xhci: bad doorbell %d\n", (int)reg);
+            XHCI_GUEST_ERR("doorbell %d does not exist", (int)reg);
         } else if (epid == 0 || epid > 31) {
-            DPRINTF("xhci: bad doorbell %d write: 0x%x\n",
-                    (int)reg, (uint32_t)val);
+            XHCI_GUEST_ERR("doorbell %d written with 0x%x", (int)reg,
+                           (uint32_t)val);
         } else {
             xhci_kick_ep(xhci, reg, epid, streamid);
         }
@@ -3403,50 +3722,33 @@ static USBBusOps xhci_bus_ops = {
     .wakeup_endpoint = xhci_wakeup_endpoint,
 };
 
-static void usb_xhci_init(XHCIState *xhci)
+static bool usb_xhci_init(XHCIState *xhci, Error **errp)
 {
-    XHCIPort *port;
-    unsigned int i, usbports, speedmask;
+    unsigned int i, usbports;
 
     xhci->usbsts = USBSTS_HCH;
 
-    if (xhci->numports_2 > XHCI_MAXPORTS_2) {
-        xhci->numports_2 = XHCI_MAXPORTS_2;
-    }
-    if (xhci->numports_3 > XHCI_MAXPORTS_3) {
-        xhci->numports_3 = XHCI_MAXPORTS_3;
+    if (!xhci_declare_ports(xhci, errp)) {
+        return false;
     }
     usbports = MAX(xhci->numports_2, xhci->numports_3);
-    xhci->numports = xhci->numports_2 + xhci->numports_3;
 
     usb_bus_new(&xhci->bus, sizeof(xhci->bus), &xhci_bus_ops, xhci->hostOpaque);
 
     for (i = 0; i < usbports; i++) {
-        speedmask = 0;
+        unsigned int speedmask = 0;
+
         if (i < xhci->numports_2) {
-            port = &xhci->ports[i + xhci->numports_3];
-            port->portnr = i + 1 + xhci->numports_3;
-            port->uport = &xhci->uports[i];
-            port->speedmask =
-                USB_SPEED_MASK_LOW  |
-                USB_SPEED_MASK_FULL |
-                USB_SPEED_MASK_HIGH;
-            assert(i < XHCI_MAXPORTS);
-            snprintf(port->name, sizeof(port->name), "usb2 port #%d", i+1);
-            speedmask |= port->speedmask;
+            speedmask |= xhci->ports[xhci->port_of[0][i]].speedmask;
         }
         if (i < xhci->numports_3) {
-            port = &xhci->ports[i];
-            port->portnr = i + 1;
-            port->uport = &xhci->uports[i];
-            port->speedmask = USB_SPEED_MASK_SUPER;
-            assert(i < XHCI_MAXPORTS);
-            snprintf(port->name, sizeof(port->name), "usb3 port #%d", i+1);
-            speedmask |= port->speedmask;
+            speedmask |= xhci->ports[xhci->port_of[1][i]].speedmask;
         }
         usb_register_port(&xhci->bus, &xhci->uports[i], xhci, i,
                           &xhci_uport_ops, speedmask);
     }
+
+    return true;
 }
 
 static void usb_xhci_realize(DeviceState *dev, Error **errp)
@@ -3476,14 +3778,43 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
         xhci->max_pstreams_mask = 0;
     }
 
-    usb_xhci_init(xhci);
+    if (xhci->legacy_support || xhci->numscratchpads ||
+        xhci->reset_delay_us || xhci->port_reset_delay_us ||
+        xhci->command_delay_us) {
+        error_setg(&xhci->migration_blocker, "Migration is not supported for "
+                   "an xHCI device that resembles a real one");
+        if (migrate_add_blocker(&xhci->migration_blocker, errp) < 0) {
+            return;
+        }
+    }
+
+    if (xhci->ist > 0xf) {
+        error_setg(errp, "ist must be at most 15");
+        return;
+    }
+    if (xhci->numscratchpads > 0x3ff) {
+        error_setg(errp, "scratchpads must be at most 1023");
+        return;
+    }
+
+    if (!usb_xhci_init(xhci, errp)) {
+        return;
+    }
+    xhci_declare_capabilities(xhci);
+    xhci_fault_init(xhci);
     xhci->mfwrap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_mfwrap_timer, xhci);
+    xhci->reset_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_reset_timer,
+                                     xhci);
+    xhci->command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_command_timer,
+                                       xhci);
 
     memory_region_init(&xhci->mem, OBJECT(dev), "xhci", XHCI_LEN_REGS);
     memory_region_init_io(&xhci->mem_cap, OBJECT(dev), &xhci_cap_ops, xhci,
                           "capabilities", LEN_CAP);
     memory_region_init_io(&xhci->mem_oper, OBJECT(dev), &xhci_oper_ops, xhci,
                           "operational", 0x400);
+    memory_region_init_io(&xhci->mem_ext, OBJECT(dev), &xhci_ext_ops, xhci,
+                          "extended", sizeof(xhci->ext_caps));
     memory_region_init_io(&xhci->mem_runtime, OBJECT(dev), &xhci_runtime_ops,
                            xhci, "runtime", LEN_RUNTIME);
     memory_region_init_io(&xhci->mem_doorbell, OBJECT(dev), &xhci_doorbell_ops,
@@ -3491,6 +3822,7 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
 
     memory_region_add_subregion(&xhci->mem, 0,            &xhci->mem_cap);
     memory_region_add_subregion(&xhci->mem, OFF_OPER,     &xhci->mem_oper);
+    memory_region_add_subregion(&xhci->mem, OFF_EXTENDED, &xhci->mem_ext);
     memory_region_add_subregion(&xhci->mem, OFF_RUNTIME,  &xhci->mem_runtime);
     memory_region_add_subregion(&xhci->mem, OFF_DOORBELL, &xhci->mem_doorbell);
 
@@ -3498,6 +3830,8 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
         XHCIPort *port = &xhci->ports[i];
         uint32_t offset = OFF_OPER + 0x400 + 0x10 * i;
         port->xhci = xhci;
+        port->reset_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                         xhci_port_reset_timer, port);
         memory_region_init_io(&port->mem, OBJECT(dev), &xhci_port_ops, port,
                               port->name, 0x10);
         memory_region_add_subregion(&xhci->mem, offset, &port->mem);
@@ -3519,14 +3853,21 @@ static void usb_xhci_unrealize(DeviceState *dev)
         timer_free(xhci->mfwrap_timer);
         xhci->mfwrap_timer = NULL;
     }
+    g_clear_pointer(&xhci->reset_timer, timer_free);
+    g_clear_pointer(&xhci->command_timer, timer_free);
+    xhci_fault_exit(xhci);
+    xhci_declare_exit(xhci);
+    migrate_del_blocker(&xhci->migration_blocker);
 
     memory_region_del_subregion(&xhci->mem, &xhci->mem_cap);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_oper);
+    memory_region_del_subregion(&xhci->mem, &xhci->mem_ext);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_runtime);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_doorbell);
 
     for (i = 0; i < xhci->numports; i++) {
         XHCIPort *port = &xhci->ports[i];
+        g_clear_pointer(&port->reset_timer, timer_free);
         memory_region_del_subregion(&xhci->mem, &port->mem);
     }
 
@@ -3562,7 +3903,7 @@ static int usb_xhci_post_load(void *opaque, int version_id)
         assert(slot->uport && slot->uport->dev);
 
         for (epid = 1; epid <= 31; epid++) {
-            pctx = slot->ctx + 32 * epid;
+            pctx = xhci_context(xhci, slot->ctx, epid);
             xhci_dma_read_u32s(xhci, pctx, ep_ctx, sizeof(ep_ctx));
             state = ep_ctx[0] & EP_STATE_MASK;
             if (state == EP_DISABLED) {
@@ -3698,9 +4039,40 @@ static const Property xhci_properties[] = {
                     XHCI_FLAG_ENABLE_STREAMS, true),
     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),
     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
+    DEFINE_PROP_STRING("protocols", XHCIState, protocols),
+    DEFINE_PROP_UINT16("hci-version", XHCIState, version, 0x100),
+    DEFINE_PROP_BOOL("context64", XHCIState, context64, false),
+    DEFINE_PROP_UINT8("ist", XHCIState, ist, 0xf),
+    DEFINE_PROP_UINT16("scratchpads", XHCIState, numscratchpads, 0),
+    DEFINE_PROP_BOOL("legacy-support", XHCIState, legacy_support, false),
+    DEFINE_PROP_BOOL("strict", XHCIState, strict, false),
+    DEFINE_PROP_UINT32("reset-delay-us", XHCIState, reset_delay_us, 0),
+    DEFINE_PROP_UINT32("port-reset-delay-us", XHCIState,
+                       port_reset_delay_us, 0),
+    DEFINE_PROP_UINT32("command-delay-us", XHCIState, command_delay_us, 0),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
                      DeviceState *),
 };
+
+/* A reset of the device, not by the host through HCRST */
+static void xhci_reset(DeviceState *dev)
+{
+    XHCIState *xhci = XHCI(dev);
+
+    timer_del(xhci->reset_timer);
+    xhci_reset_registers(xhci);
+    xhci_declare_reset(xhci);
+}
+
+static void xhci_instance_init(Object *obj)
+{
+    xhci_fault_add_property(obj);
+}
+
+static void xhci_instance_finalize(Object *obj)
+{
+    xhci_fault_finalize(XHCI(obj));
+}
 
 static void xhci_class_init(ObjectClass *klass, const void *data)
 {
@@ -3717,6 +4089,8 @@ static const TypeInfo xhci_info = {
     .name          = TYPE_XHCI,
     .parent        = TYPE_DEVICE,
     .instance_size = sizeof(XHCIState),
+    .instance_init = xhci_instance_init,
+    .instance_finalize = xhci_instance_finalize,
     .class_init    = xhci_class_init,
 };
 

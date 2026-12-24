@@ -77,3 +77,4 @@
 { 'include': 'cxl.json' }
 { 'include': 'nvme.json' }
 { 'include': 'uefi.json' }
+{ 'include': 'xhci.json' }

@@ -70,6 +70,7 @@ if have_system
     'misc-i386',
     'tpm',
     'uefi',
+    'xhci',
   ]
 endif
 if have_system or have_tools

@@ -194,6 +194,7 @@ usb_xhci_xfer_success(void *xfer, uint32_t bytes) "%p: len %d"
 usb_xhci_xfer_error(void *xfer, uint32_t ret) "%p: ret %d"
 usb_xhci_unimplemented(const char *item, int nr) "%s (0x%x)"
 usb_xhci_enforced_limit(const char *item) "%s"
+usb_xhci_fault(const char *kind, uint8_t addr, uint8_t ep) "%s addr %u ep %u"
 
 # hcd-dwc2.c
 usb_dwc2_update_irq(uint32_t level) "level=%d"

@@ -1,0 +1,108 @@
+# -*- Mode: Python -*-
+# vim: filetype=python
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+##
+# ********************
+# xHCI USB controllers
+# ********************
+##
+
+##
+# @XhciFaultKind:
+#     What goes wrong in an emulated xHCI controller.
+#
+# @delay: the transfer starts only after @us.
+#
+# @lose: the transfer never ends.  Its endpoint makes no progress
+#     until it is stopped.
+#
+# @transaction-error: the transfer ends with a USB Transaction Error,
+#     as after three failed attempts, and its endpoint halts.
+#
+# @split-error: as @transaction-error, but with a Split Transaction
+#     Error, the error of a transaction translator in a hub.
+#
+# @babble: as @transaction-error, but with a Babble Detected Error.
+#
+# @stall: as @transaction-error, but with a Stall Error.
+#
+# @no-irq: the transfer is executed, but no interrupt is raised for
+#     the event at its end.
+#
+# @disconnect: the transfer is executed, and then the device drops
+#     off the bus.  With @us, it is connected again after that time.
+#     Setting the faults again also connects it.
+#
+# @lose-command: the next command on the command ring never ends.  The
+#     command ring makes no progress until it is aborted.
+#
+# @fatal: the transfer never ends and the controller reports a Host
+#     System Error.  It does nothing more until it is reset.
+#
+# @gone: the transfer never ends and the controller falls off the bus:
+#     all registers and the configuration space read as ones, and
+#     writes are ignored.  With @us, it comes back after that time in
+#     the state that follows a conventional reset.  Setting the faults
+#     again also brings it back.
+#
+# Since: 11.2
+##
+{ 'enum': 'XhciFaultKind',
+  'data': [ 'delay', 'lose', 'transaction-error', 'split-error',
+            'babble', 'stall', 'no-irq', 'disconnect', 'lose-command',
+            'fatal', 'gone' ] }
+
+##
+# @XhciFault:
+#     A fault of an emulated xHCI controller, and the transfers that
+#     it befalls.
+#
+# @kind: what goes wrong
+#
+# @device: only transfers of the USB device with this id
+#
+# @endpoint: only transfers of the endpoint with this address, that
+#     is, with bit 7 set for an IN endpoint; 0 is the control endpoint
+#
+# @skip: the number of these transfers to spare at first (default: 0)
+#
+# @every: of the transfers that follow, only the first in each group
+#     of this many (default: 1)
+#
+# @count: the number of times that the fault occurs (default: no
+#     limit)
+#
+# @us: how long the fault lasts, in microseconds
+#
+# @seen: the number of transfers that were candidates so far (ignored
+#     when setting the faults)
+#
+# @hits: the number of times that the fault has occurred so far
+#     (ignored when setting the faults)
+#
+# Since: 11.2
+##
+{ 'struct': 'XhciFault',
+  'data': { 'kind': 'XhciFaultKind',
+            '*device': 'str',
+            '*endpoint': 'uint8',
+            '*skip': 'uint64',
+            '*every': 'uint64',
+            '*count': 'uint64',
+            '*us': 'uint64',
+            '*seen': 'uint64',
+            '*hits': 'uint64' } }
+
+##
+# @XhciFaultsWrapper:
+#     List wrapper of `XhciFault`.
+#
+# @faults: the faults of a controller.  The first one that applies to
+#     a transfer takes effect.
+#
+# Since: 11.2
+##
+{ 'struct': 'XhciFaultsWrapper',
+  'data': { 'faults': [ 'XhciFault' ] } }

@@ -162,6 +162,7 @@ struct KVMState
     struct KVMMsrEnergy msr_energy;
     NotifyVmexitOption notify_vmexit;
     uint32_t notify_window;
+    uint32_t apic_bus_cycle_ns; /* 0: the rate KVM picks */
     uint32_t xen_version;
     uint32_t xen_caps;
     uint16_t xen_gnttab_max_frames;

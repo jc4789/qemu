@@ -2095,6 +2095,17 @@ int kvm_arch_pre_create_vcpu(CPUState *cpu, Error **errp)
                 return ret;
             }
         }
+
+        if (kvm_state->apic_bus_cycle_ns) {
+            ret = kvm_vm_enable_cap(kvm_state, KVM_CAP_X86_APIC_BUS_CYCLES_NS,
+                                    0, kvm_state->apic_bus_cycle_ns);
+            if (ret < 0) {
+                error_setg_errno(errp, -ret,
+                                 "Failed to set the APIC bus cycle to %u ns",
+                                 kvm_state->apic_bus_cycle_ns);
+                return ret;
+            }
+        }
     }
 
     if (is_tdx_vm()) {
@@ -2288,7 +2299,9 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
         }
     }
 
-    env->apic_bus_freq = KVM_APIC_BUS_FREQUENCY;
+    env->apic_bus_freq = kvm_state->apic_bus_cycle_ns ?
+                         NANOSECONDS_PER_SECOND / kvm_state->apic_bus_cycle_ns :
+                         KVM_APIC_BUS_FREQUENCY;
 
     /*
      * kvm_hyperv_expand_features() is called here for the second time in case
@@ -7009,6 +7022,35 @@ static void kvm_arch_set_notify_window(Object *obj, Visitor *v,
     s->notify_window = value;
 }
 
+static void kvm_arch_get_apic_bus_cycle_ns(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    KVMState *s = KVM_STATE(obj);
+    uint32_t value = s->apic_bus_cycle_ns;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void kvm_arch_set_apic_bus_cycle_ns(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    KVMState *s = KVM_STATE(obj);
+    uint32_t value;
+
+    if (s->fd != -1) {
+        error_setg(errp, "Cannot set properties after the accelerator has been initialized");
+        return;
+    }
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+
+    s->apic_bus_cycle_ns = value;
+}
+
 static void kvm_arch_get_xen_version(Object *obj, Visitor *v,
                                      const char *name, void *opaque,
                                      Error **errp)
@@ -7127,6 +7169,15 @@ void kvm_arch_accel_class_init(ObjectClass *oc)
     object_class_property_set_description(oc, "notify-window",
                                           "Clock cycles without an event window "
                                           "after which a notification VM exit occurs");
+
+    object_class_property_add(oc, "apic-bus-cycle-ns", "uint32",
+                              &uint32_type_info,
+                              kvm_arch_get_apic_bus_cycle_ns,
+                              kvm_arch_set_apic_bus_cycle_ns,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "apic-bus-cycle-ns",
+                                          "Length of one APIC timer count at "
+                                          "divide by 1, in nanoseconds");
 
     object_class_property_add(oc, "xen-version", "uint32", &uint32_type_info,
                               kvm_arch_get_xen_version,

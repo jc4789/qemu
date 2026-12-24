@@ -251,6 +251,7 @@ DEF("accel", HAS_ARG, QEMU_OPTION_accel,
     "                dirty-ring-size=n (KVM dirty ring GFN count, default 0)\n"
     "                eager-split-size=n (KVM Eager Page Split chunk size, default 0, disabled. ARM only)\n"
     "                notify-vmexit=run|internal-error|disable,notify-window=n (enable notify VM exit and set notify window, x86 only)\n"
+    "                apic-bus-cycle-ns=n (length of one APIC timer count, x86 KVM only)\n"
     "                thread=single|multi (enable multi-threaded TCG)\n"
     "                device=path (KVM device path, default /dev/kvm)\n", QEMU_ARCH_ALL)
 SRST
@@ -332,6 +333,11 @@ SRST
         This feature can mitigate the CPU stuck issue due to event windows don't
         open up for a specified of time (i.e. notify-window).
         Default: notify-vmexit=run,notify-window=0.
+
+    ``apic-bus-cycle-ns=n``
+        Sets how many nanoseconds one count of the guest's APIC timer takes
+        with the divide value 1, for a guest that has to see the rate of a
+        particular machine. By default KVM picks the rate (1 ns).
 
     ``device=path``
         Sets the path to the KVM device node. Defaults to ``/dev/kvm``. This

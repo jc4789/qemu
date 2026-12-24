@@ -5129,7 +5129,9 @@ SRST
     guest) can be enabled via ``cpu-pm=on`` (disabled by default). This
     works best when host CPU is not overcommitted. When used, host
     estimates of CPU cycle and power utilization will be incorrect, not
-    taking into account guest idle time.
+    taking into account guest idle time. Where the host kernel allows it,
+    the guest also reads the APERF and MPERF counters of the host CPU it
+    runs on.
 ERST
 
 DEF("gdb", HAS_ARG, QEMU_OPTION_gdb, \
